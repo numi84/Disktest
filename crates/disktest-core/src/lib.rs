@@ -42,7 +42,10 @@ pub use probe::{
     delete_probe_files, run_fake_capacity_probe, ProbeConfig, ProbeProgress, ProbeResult,
     DEFAULT_PROBE_SIZE_BYTES, PROBE_PREFIX, PROBE_SUFFIX,
 };
-pub use profiles::{recommend_profile, DeviceProfile, ProfilePreset, ALL_PROFILES};
+pub use profiles::{
+    drive_type_label, evaluate_pattern_selection, recommend_patterns_for_volume, recommend_profile,
+    DeviceProfile, PatternRecommendation, ProfilePreset, ALL_PROFILES,
+};
 pub use session::{
     check_path_for_session, scan_drives_for_sessions, ScannedSession, SessionData, SessionError,
     SessionManager, SESSION_FILENAME, SESSION_VERSION,

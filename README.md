@@ -33,7 +33,7 @@ Disktest/
 
 ## Features
 
-- **Geräte-Profile (`auto` / `ssd` / `hdd` / `usb`):** Erkennt `NVMe`/`SATA`/`USB` und `SSD`/`HDD` automatisch; `ssd` und `usb` nutzen standardmäßig schonendes 1× `Random` (spart ~80 % TBW, erkennt Fake-Sticks); `usb` verwendet 8-MB-Chunks
+- **Geräte-Profile (`auto` / `ssd` / `hdd` / `usb`) & Muster-Vorschlag vor Teststart:** Erkennt `NVMe`/`SATA`/`USB`/`SD` und `SSD`/`HDD` automatisch (unter Windows per IOCTL, unter Linux via `/proc/mounts` + `/sys/block`). `ssd` und `usb` nutzen standardmäßig schonendes 1× `Random` (spart ~80 % TBW, erkennt Fake-Sticks); `usb` verwendet 8-MB-Chunks. Die GUI zeigt unterhalb der Testmuster ein Empfehlungsbanner samt Button **„Empfehlung übernehmen“** und fragt vor dem Start nach, falls die Auswahl vom erkannten Laufwerkstyp abweicht. Die CLI bietet `disktest info` mit Typ/Empfehlung/Begründung sowie `disktest run --confirm` für eine interaktive Vorab-Bestätigung.
 - **Dateisystem- & FAT32-Schutz:** Erkennt u. a. `NTFS`, `exFAT`, `FAT32` und begrenzt die Dateigröße auf FAT32 automatisch auf ≤ 2 GB (4-GB-Limit)
 - **Direct I/O (Lesen & Schreiben) + Double-Buffering:** Sektor-ausgerichtete `AlignedBuffer` für `FILE_FLAG_NO_BUFFERING` beim Lesen und Schreiben sowie Producer-Consumer-Pipelining für hohe NVMe-Durchsätze
 - **Adaptives Slow-I/O-Timeout & Chunk-Auswahl:** Wählbare Chunk-Größe (`4`–`64 MB`) in CLI & GUI sowie dynamisch skalierende Timeout-Schwelle gegen Falsch-Warnungen auf USB-2.0-Sticks
@@ -65,6 +65,21 @@ Nach dem Release-Build liegen die eigenständigen Binaries unter:
 - `target\release\disktest.exe` (CLI)
 - `target\release\disktest-gui.exe` (GUI)
 
+### Build unter Linux
+
+Die gesamte Workspace-Codebasis ist plattformübergreifend ausgelegt (`posix_fadvise`, `statvfs`, `/proc/mounts` + `/sys/block`).
+
+```bash
+# CLI (ohne zusätzliche Desktop-Bibliotheken)
+cargo build --release -p disktest-cli
+
+# GUI (Debian/Ubuntu: Systembibliotheken für egui/eframe & rfd)
+sudo apt install libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev
+cargo build --release -p disktest-gui
+```
+
+> Hinweis: `O_DIRECT` und NVMe-S.M.A.R.T. fallen unter Linux derzeit sauber auf `posix_fadvise(POSIX_FADV_DONTNEED)` bzw. deaktiviertes Health-Monitoring zurück.
+
 ## GUI starten
 
 ```powershell
@@ -87,6 +102,9 @@ disktest info D:\ --json
 
 # Neuen Test mit automatischer Profil-Erkennung (SSD/NVMe, HDD, USB) starten
 disktest run D:\ --size-gb 50
+
+# Vor Teststart Laufwerkserkennung & Muster-Empfehlung interaktiv bestätigen
+disktest run D:\ --size-gb 50 --confirm
 
 # Explizites Profil oder eigene Muster / Chunk-Größe / Timeout angeben
 disktest run D:\ --profile ssd --size-gb 50

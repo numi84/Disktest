@@ -7,13 +7,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use disktest_core::{
-    check_path_for_session, default_user_log_dir, format_bytes, format_duration,
-    format_speed_mbps, get_disk_space, get_volume_info, list_available_drives,
-    run_fake_capacity_probe, scan_drives_for_sessions, AppSettings, DeviceProfile,
-    DriveHealthSnapshot, EngineControl, FileAnalysisResult, FileAnalyzer, FileManager, LogEntry,
-    LogLevel, PatternType, ProbeConfig, ProbeProgress, ProbeResult, ScannedSession, SessionData,
-    SessionManager, TestConfig, TestEngine, TestEvent, TestState, TestSummary, ThemeMode,
-    VolumeInfo, DEFAULT_GUI_PATTERNS, PATTERN_SEQUENCE,
+    check_path_for_session, default_user_log_dir, evaluate_pattern_selection, format_bytes,
+    format_duration, format_speed_mbps, get_disk_space, get_volume_info, list_available_drives,
+    recommend_patterns_for_volume, run_fake_capacity_probe, scan_drives_for_sessions, AppSettings,
+    DeviceProfile, DriveHealthSnapshot, EngineControl, FileAnalysisResult, FileAnalyzer,
+    FileManager, LogEntry, LogLevel, PatternRecommendation, PatternType, ProbeConfig,
+    ProbeProgress, ProbeResult, ScannedSession, SessionData, SessionManager, TestConfig,
+    TestEngine, TestEvent, TestState, TestSummary, ThemeMode, VolumeInfo, DEFAULT_GUI_PATTERNS,
+    PATTERN_SEQUENCE,
 };
 use egui::{Context, Key, Modifiers, ThemePreference};
 
@@ -76,6 +77,13 @@ pub enum ActiveDialog {
     DriveSelection {
         drives: Vec<PathBuf>,
         selected: String,
+        selected_volume: VolumeInfo,
+        cached_selected: String,
+    },
+    PatternSuggestionConfirm {
+        recommendation: PatternRecommendation,
+        advice: String,
+        current_patterns: Vec<PatternType>,
     },
     MultiSessionSelection {
         sessions: Vec<ScannedSession>,
@@ -142,6 +150,8 @@ pub struct DiskTestApp {
     pub chunk_size_mb: usize,
     pub device_profile: DeviceProfile,
     pub volume_info: VolumeInfo,
+    pub last_detected_path: String,
+    pub patterns_manually_overridden: bool,
     pub log_in_userdir: bool,
     pub selected_patterns: HashSet<PatternType>,
     pub completed_patterns: Vec<String>,
@@ -224,6 +234,8 @@ impl DiskTestApp {
             chunk_size_mb: 32,
             device_profile: DeviceProfile::Auto,
             volume_info: VolumeInfo::unknown(),
+            last_detected_path: String::new(),
+            patterns_manually_overridden: false,
             log_in_userdir: false,
             selected_patterns,
             completed_patterns: Vec::new(),
@@ -275,6 +287,7 @@ impl DiskTestApp {
 
     pub fn apply_profile(&mut self, profile: DeviceProfile) {
         self.device_profile = profile;
+        self.patterns_manually_overridden = false;
         if self.test_state != TestState::Idle || self.resume_mode {
             return;
         }
@@ -289,6 +302,32 @@ impl DiskTestApp {
         self.add_log(
             LogLevel::Info,
             format!("Profil angewendet: {} ({})", preset.profile.display_name(), preset.description),
+        );
+    }
+
+    pub fn apply_recommended_patterns(&mut self) {
+        self.device_profile = DeviceProfile::Auto;
+        self.patterns_manually_overridden = false;
+        if self.test_state != TestState::Idle || self.resume_mode {
+            return;
+        }
+        let rec = recommend_patterns_for_volume(&self.volume_info);
+        self.selected_patterns = rec.patterns.iter().copied().collect();
+        self.chunk_size_mb = (rec.chunk_size_bytes / (1024 * 1024)).max(1);
+        if let Some(cap) = rec.max_file_size_mb {
+            if self.file_size_mb > cap {
+                self.file_size_mb = cap;
+            }
+        }
+        let codes: Vec<&str> = rec.patterns.iter().map(|p| p.as_code()).collect();
+        self.add_log(
+            LogLevel::Info,
+            format!(
+                "Empfehlung übernommen ({}): {} – {}",
+                rec.drive_label,
+                codes.join(", "),
+                rec.reason
+            ),
         );
     }
 
@@ -364,6 +403,13 @@ impl DiskTestApp {
         }
 
         self.volume_info = get_volume_info(p);
+        let path_changed = self.last_detected_path != self.target_path;
+        if path_changed {
+            self.last_detected_path = self.target_path.clone();
+            if self.test_state == TestState::Idle && !self.resume_mode {
+                self.patterns_manually_overridden = false;
+            }
+        }
         if self.volume_info.is_fat32() && self.file_size_mb > 2048 {
             self.file_size_mb = 2048;
             self.add_log(
@@ -374,9 +420,23 @@ impl DiskTestApp {
         if self.device_profile == DeviceProfile::Auto
             && self.test_state == TestState::Idle
             && !self.resume_mode
+            && !self.patterns_manually_overridden
         {
-            let preset = self.device_profile.preset(&self.volume_info);
-            self.chunk_size_mb = (preset.chunk_size_bytes / (1024 * 1024)).max(1);
+            let rec = recommend_patterns_for_volume(&self.volume_info);
+            self.selected_patterns = rec.patterns.iter().copied().collect();
+            self.chunk_size_mb = (rec.chunk_size_bytes / (1024 * 1024)).max(1);
+            if path_changed {
+                let codes: Vec<&str> = rec.patterns.iter().map(|p| p.as_code()).collect();
+                self.add_log(
+                    LogLevel::Info,
+                    format!(
+                        "Laufwerk erkannt: {} | Empfohlene Muster: {} – {}",
+                        rec.drive_label,
+                        codes.join(", "),
+                        rec.reason
+                    ),
+                );
+            }
         }
 
         let file_size_bytes = self.file_size_mb.max(128) * 1024 * 1024;
@@ -506,6 +566,22 @@ impl DiskTestApp {
             }
         }
 
+        self.check_pattern_suggestion_or_launch(ctx);
+    }
+
+    pub fn check_pattern_suggestion_or_launch(&mut self, ctx: &Context) {
+        let target = PathBuf::from(&self.target_path);
+        self.volume_info = get_volume_info(&target);
+        let current_patterns = self.ordered_selected_patterns();
+        if let Some(advice) = evaluate_pattern_selection(&self.volume_info, &current_patterns) {
+            let recommendation = recommend_patterns_for_volume(&self.volume_info);
+            self.dialog = Some(ActiveDialog::PatternSuggestionConfirm {
+                recommendation,
+                advice,
+                current_patterns,
+            });
+            return;
+        }
         self.launch_new_test(ctx);
     }
 
@@ -969,6 +1045,7 @@ impl DiskTestApp {
     }
 
     pub fn try_deselect_all_patterns(&mut self) {
+        self.patterns_manually_overridden = true;
         let mut new_set = HashSet::new();
         new_set.insert(PATTERN_SEQUENCE[0]);
         self.apply_pattern_selection_change(new_set);
@@ -984,6 +1061,7 @@ impl DiskTestApp {
             }
             new_set.remove(&pattern);
         }
+        self.patterns_manually_overridden = true;
         self.apply_pattern_selection_change(new_set);
     }
 
@@ -1227,6 +1305,8 @@ impl DiskTestApp {
             self.dialog = Some(ActiveDialog::DriveSelection {
                 drives: self.available_drives.clone(),
                 selected: self.target_path.clone(),
+                selected_volume: VolumeInfo::unknown(),
+                cached_selected: String::new(),
             });
         } else if found.len() == 1 {
             self.handle_single_scanned_session(found.into_iter().next().unwrap());

@@ -5,7 +5,7 @@ use directories::UserDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DiskTestError, Result};
-use crate::profiles::{recommend_profile, DeviceProfile};
+use crate::profiles::{recommend_patterns_for_volume, recommend_profile, DeviceProfile};
 
 /// Maximale Dateigröße unter FAT32 (4 GiB - 1 Byte).
 pub const FAT32_MAX_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024 - 1;
@@ -147,6 +147,9 @@ pub struct DiskInfoSummary {
     pub media_type: MediaType,
     pub recommended_profile: DeviceProfile,
     pub max_file_size_bytes: Option<u64>,
+    pub drive_type_label: String,
+    pub recommended_patterns: Vec<String>,
+    pub recommendation_reason: String,
 }
 
 /// Ermittelt Speicherplatzinformationen für `path`.
@@ -374,6 +377,7 @@ pub fn format_duration(seconds: f64) -> String {
 pub fn get_disk_info_summary(path: &Path) -> Result<DiskInfoSummary> {
     let space = get_disk_space(path)?;
     let vol = get_volume_info(path);
+    let rec = recommend_patterns_for_volume(&vol);
     Ok(DiskInfoSummary {
         path: path.to_string_lossy().to_string(),
         exists: path.exists(),
@@ -385,12 +389,152 @@ pub fn get_disk_info_summary(path: &Path) -> Result<DiskInfoSummary> {
         total_formatted: format_bytes(space.total_bytes),
         free_formatted: format_bytes(space.free_bytes),
         used_formatted: format_bytes(space.used_bytes),
-        recommended_profile: vol.recommended_profile(),
+        recommended_profile: rec.profile,
         filesystem: vol.filesystem,
         bus_type: vol.bus_type,
         media_type: vol.media_type,
         max_file_size_bytes: vol.max_file_size_bytes,
+        drive_type_label: rec.drive_label,
+        recommended_patterns: rec
+            .patterns
+            .iter()
+            .map(|p| p.as_code().to_string())
+            .collect(),
+        recommendation_reason: rec.reason,
     })
+}
+
+/// Parst `/proc/mounts` und liefert `(device, fstype)` für den längsten passenden Mountpoint.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_mounts_entry(
+    mounts_content: &str,
+    canonical_path: &str,
+) -> Option<(String, String)> {
+    let norm_path = if canonical_path.len() > 1 {
+        canonical_path.trim_end_matches('/')
+    } else {
+        canonical_path
+    };
+
+    let mut best: Option<(usize, String, String)> = None;
+    for line in mounts_content.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(raw_dev), Some(raw_mount), Some(fstype)) =
+            (cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+
+        let mount = unescape_proc_mount_field(raw_mount);
+        let matches = if mount == "/" {
+            norm_path.starts_with('/')
+        } else {
+            norm_path == mount
+                || norm_path
+                    .strip_prefix(&mount)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+
+        if matches {
+            let len = mount.len();
+            if best.as_ref().is_none_or(|(best_len, _, _)| len > *best_len) {
+                best = Some((
+                    len,
+                    unescape_proc_mount_field(raw_dev),
+                    fstype.to_string(),
+                ));
+            }
+        }
+    }
+
+    best.map(|(_, dev, fs)| (dev, fs))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_proc_mount_field(field: &str) -> String {
+    field
+        .replace(r"\040", " ")
+        .replace(r"\011", "\t")
+        .replace(r"\012", "\n")
+        .replace(r"\134", r"\")
+}
+
+/// Extrahiert den Basis-Blockgerätenamen unter Linux (z. B. `nvme0n1p2` -> `nvme0n1`, `sda1` -> `sda`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn linux_base_block_device(device_path: &str) -> Option<String> {
+    let name = device_path.strip_prefix("/dev/")?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+
+    if name.starts_with("nvme") || name.starts_with("mmcblk") || name.starts_with("loop") {
+        if let Some(pos) = name.rfind('p') {
+            if pos > 0 && name[pos + 1..].chars().all(|c| c.is_ascii_digit()) {
+                return Some(name[..pos].to_string());
+            }
+        }
+        return Some(name.to_string());
+    }
+
+    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Klassifiziert ein Linux-Volume anhand von Dateisystem, Blockgerät, sysfs-Pfad und `rotational`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn classify_linux_volume(
+    fstype: Option<&str>,
+    base_dev: Option<&str>,
+    sysfs_link: Option<&str>,
+    rotational: Option<&str>,
+) -> VolumeInfo {
+    let (filesystem, max_file_size_bytes) = match fstype.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref fs) if fs == "vfat" || fs == "msdos" => {
+            (Some("FAT32".to_string()), Some(FAT32_MAX_FILE_SIZE_BYTES))
+        }
+        Some(ref fs) if !fs.is_empty() => (Some(fstype.unwrap().trim().to_string()), None),
+        _ => (None, None),
+    };
+
+    let media_type = match rotational.map(str::trim) {
+        Some("0") => MediaType::Ssd,
+        Some("1") => MediaType::Hdd,
+        _ => MediaType::Unknown,
+    };
+
+    let sysfs_lower = sysfs_link.map(|s| s.to_ascii_lowercase());
+    let bus_type = if let Some(dev) = base_dev {
+        if dev.starts_with("nvme") {
+            BusType::Nvme
+        } else if dev.starts_with("mmcblk") {
+            BusType::SdMmc
+        } else if dev.starts_with("vd") {
+            BusType::Virtual
+        } else if sysfs_lower.as_deref().is_some_and(|s| s.contains("/usb")) {
+            BusType::Usb
+        } else if sysfs_lower.as_deref().is_some_and(|s| s.contains("/ata")) {
+            BusType::Sata
+        } else if sysfs_lower.as_deref().is_some_and(|s| s.contains("/sas")) {
+            BusType::Sas
+        } else if dev.starts_with("sd") {
+            BusType::Scsi
+        } else {
+            BusType::Unknown
+        }
+    } else {
+        BusType::Unknown
+    };
+
+    VolumeInfo {
+        filesystem,
+        bus_type,
+        media_type,
+        max_file_size_bytes,
+    }
 }
 
 /// Standard-Verzeichnis für Logs im Benutzerordner (`<HOME>/DiskTest_Logs`).
@@ -425,5 +569,70 @@ mod tests {
         let space = get_disk_space(dir.path()).unwrap();
         assert!(space.total_bytes > 0);
         assert!(space.total_bytes >= space.free_bytes);
+    }
+
+    #[test]
+    fn test_linux_mount_and_volume_helpers() {
+        let mounts = "\
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0
+/dev/sda1 /mnt/data ext4 rw,relatime 0 0
+/dev/sdb1 /media/user/USB\\040Stick vfat rw,relatime 0 0
+/dev/mmcblk0p1 /media/user/sdcard exfat rw,relatime 0 0
+";
+        assert_eq!(
+            parse_proc_mounts_entry(mounts, "/home/test"),
+            Some(("/dev/nvme0n1p2".to_string(), "ext4".to_string()))
+        );
+        assert_eq!(
+            parse_proc_mounts_entry(mounts, "/media/user/USB Stick/sub"),
+            Some(("/dev/sdb1".to_string(), "vfat".to_string()))
+        );
+
+        assert_eq!(
+            linux_base_block_device("/dev/nvme0n1p2"),
+            Some("nvme0n1".to_string())
+        );
+        assert_eq!(
+            linux_base_block_device("/dev/mmcblk0p1"),
+            Some("mmcblk0".to_string())
+        );
+        assert_eq!(linux_base_block_device("/dev/sda1"), Some("sda".to_string()));
+        assert_eq!(linux_base_block_device("/dev/vda2"), Some("vda".to_string()));
+        assert_eq!(linux_base_block_device("tmpfs"), None);
+
+        let nvme = classify_linux_volume(
+            Some("ext4"),
+            Some("nvme0n1"),
+            Some("/sys/devices/pci0000:00/0000:00:04.0/nvme/nvme0/nvme0n1"),
+            Some("0"),
+        );
+        assert_eq!(nvme.bus_type, BusType::Nvme);
+        assert_eq!(nvme.media_type, MediaType::Ssd);
+        assert_eq!(nvme.filesystem.as_deref(), Some("ext4"));
+        assert!(!nvme.is_fat32());
+
+        let usb = classify_linux_volume(
+            Some("vfat"),
+            Some("sdb"),
+            Some("/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/host2/target2:0:0/block/sdb"),
+            Some("0"),
+        );
+        assert_eq!(usb.bus_type, BusType::Usb);
+        assert_eq!(usb.media_type, MediaType::Ssd);
+        assert!(usb.is_fat32());
+        assert_eq!(usb.max_file_size_bytes, Some(FAT32_MAX_FILE_SIZE_BYTES));
+
+        let hdd = classify_linux_volume(
+            Some("ext4"),
+            Some("sda"),
+            Some("/sys/devices/pci0000:00/0000:00:17.0/ata1/host0/block/sda"),
+            Some("1"),
+        );
+        assert_eq!(hdd.bus_type, BusType::Sata);
+        assert_eq!(hdd.media_type, MediaType::Hdd);
+
+        let sd = classify_linux_volume(Some("exfat"), Some("mmcblk0"), None, Some("0"));
+        assert_eq!(sd.bus_type, BusType::SdMmc);
+        assert_eq!(sd.media_type, MediaType::Ssd);
     }
 }

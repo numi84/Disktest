@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use disktest_core::{
-    format_bytes, format_duration, get_disk_space, PatternType, ScannedSession, SessionManager,
+    format_bytes, format_duration, get_disk_space, get_volume_info, recommend_patterns_for_volume,
+    PatternType, ScannedSession, SessionManager, VolumeInfo,
 };
 use egui::{Color32, Context, ProgressBar, RichText, ScrollArea};
 
@@ -110,7 +111,17 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
         ActiveDialog::DriveSelection {
             drives,
             mut selected,
+            mut selected_volume,
+            mut cached_selected,
         } => {
+            if selected != cached_selected {
+                selected_volume = if !selected.is_empty() && Path::new(&selected).exists() {
+                    get_volume_info(Path::new(&selected))
+                } else {
+                    VolumeInfo::unknown()
+                };
+                cached_selected = selected.clone();
+            }
             egui::Window::new("Laufwerk auswählen")
                 .collapsible(false)
                 .resizable(false)
@@ -156,6 +167,18 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
                                 .italics(),
                             );
                         }
+                        let rec = recommend_patterns_for_volume(&selected_volume);
+                        let rec_codes: Vec<&str> =
+                            rec.patterns.iter().map(|p| p.as_code()).collect();
+                        ui.label(
+                            RichText::new(format!(
+                                "Typ: {} | Empf. Muster: {}",
+                                rec.drive_label,
+                                rec_codes.join(", ")
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(100, 160, 220)),
+                        );
                     }
 
                     ui.add_space(12.0);
@@ -174,10 +197,78 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
                     });
 
                     if changed_keep {
-                        next_dialog = Some(ActiveDialog::DriveSelection { drives, selected });
+                        next_dialog = Some(ActiveDialog::DriveSelection {
+                            drives,
+                            selected,
+                            selected_volume,
+                            cached_selected,
+                        });
                     } else {
                         next_dialog = None;
                     }
+                });
+        }
+
+        ActiveDialog::PatternSuggestionConfirm {
+            recommendation,
+            advice,
+            current_patterns,
+        } => {
+            let current_codes: Vec<&str> = current_patterns.iter().map(|p| p.as_code()).collect();
+            let rec_codes: Vec<&str> = recommendation.patterns.iter().map(|p| p.as_code()).collect();
+            let rec_chunk_mb = (recommendation.chunk_size_bytes / (1024 * 1024)).max(1);
+
+            egui::Window::new("Muster-Empfehlung für erkanntes Laufwerk")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(500.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Erkanntes Laufwerk: {}",
+                            recommendation.drive_label
+                        ))
+                        .strong(),
+                    );
+                    ui.add_space(6.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        egui::Grid::new("pattern_suggest_grid")
+                            .num_columns(2)
+                            .spacing([16.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Aktuelle Auswahl:").strong());
+                                ui.label(current_codes.join(", "));
+                                ui.end_row();
+
+                                ui.label(RichText::new("Empfohlene Muster:").strong());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} (Chunk: {rec_chunk_mb} MB)",
+                                        rec_codes.join(", ")
+                                    ))
+                                    .color(Color32::from_rgb(40, 167, 69))
+                                    .strong(),
+                                );
+                                ui.end_row();
+                            });
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&advice).color(Color32::from_rgb(253, 126, 20)));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Empfehlung übernehmen & starten").clicked() {
+                            action_after = Some(PostDialogAction::AcceptRecommendedAndStart);
+                            next_dialog = None;
+                        }
+                        if ui.button("Mit aktueller Auswahl starten").clicked() {
+                            action_after = Some(PostDialogAction::LaunchNewTestDirect);
+                            next_dialog = None;
+                        }
+                        if ui.button("Abbrechen").clicked() {
+                            next_dialog = None;
+                        }
+                    });
                 });
         }
 
@@ -727,6 +818,8 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
                 app.dialog = Some(ActiveDialog::DriveSelection {
                     drives: app.available_drives.clone(),
                     selected: app.target_path.clone(),
+                    selected_volume: VolumeInfo::unknown(),
+                    cached_selected: String::new(),
                 });
             }
             PostDialogAction::OpenSession(s) => app.handle_single_scanned_session(s),
@@ -751,7 +844,12 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
                 file_size,
                 overwrite,
             } => app.finish_file_recovery(target, file_size, overwrite),
-            PostDialogAction::ForceStartNewTest => app.launch_new_test(ctx),
+            PostDialogAction::ForceStartNewTest => app.check_pattern_suggestion_or_launch(ctx),
+            PostDialogAction::AcceptRecommendedAndStart => {
+                app.apply_recommended_patterns();
+                app.launch_new_test(ctx);
+            }
+            PostDialogAction::LaunchNewTestDirect => app.launch_new_test(ctx),
             PostDialogAction::DeleteFiles(target) => app.execute_delete_files(&target),
             PostDialogAction::StopConfirmed => app.handle_stop_confirmed(),
             PostDialogAction::ApplyPatternUpdate {
@@ -791,6 +889,8 @@ enum PostDialogAction {
         overwrite: bool,
     },
     ForceStartNewTest,
+    AcceptRecommendedAndStart,
+    LaunchNewTestDirect,
     DeleteFiles(std::path::PathBuf),
     StopConfirmed,
     ApplyPatternUpdate {

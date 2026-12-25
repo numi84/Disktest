@@ -21,6 +21,24 @@ fn test_cli_info_json() {
     assert_eq!(parsed["exists"], true);
     assert_eq!(parsed["writable"], true);
     assert!(parsed["total_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        parsed["drive_type_label"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "drive_type_label missing or empty: {parsed}"
+    );
+    assert!(
+        parsed["recommended_patterns"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "recommended_patterns missing or empty: {parsed}"
+    );
+    assert!(
+        parsed["recommendation_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "recommendation_reason missing or empty: {parsed}"
+    );
 }
 
 #[test]
@@ -207,4 +225,46 @@ fn test_cli_probe_json_and_profile_ssd() {
         .filter_map(|v| v["code"].as_str().map(String::from))
         .collect();
     assert_eq!(patterns_started, vec!["RND".to_string()]);
+}
+
+#[test]
+fn test_cli_run_auto_detection_prints_recommendation() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().to_str().unwrap();
+
+    let run_out = Command::new(bin_path())
+        .args([
+            "run",
+            target,
+            "--profile",
+            "auto",
+            "--size-gb",
+            "0.001",
+            "--file-size-mb",
+            "1",
+            "--chunk-size-mb",
+            "1",
+            "--no-direct-io",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "run --profile auto failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        stdout.contains("Laufwerk:"),
+        "missing 'Laufwerk:' in output: {stdout}"
+    );
+    assert!(
+        stdout.contains("Empfehlung:"),
+        "missing 'Empfehlung:' in output: {stdout}"
+    );
+    assert!(
+        stdout.contains("Auswahl:"),
+        "missing 'Auswahl:' in output: {stdout}"
+    );
 }

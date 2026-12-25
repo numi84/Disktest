@@ -123,6 +123,20 @@ pub struct ProfilePreset {
     pub description: &'static str,
 }
 
+/// Konkrete Muster-Empfehlung inklusive Laufwerksbezeichnung und Begründung.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternRecommendation {
+    pub drive_label: String,
+    pub filesystem: Option<String>,
+    pub bus_type: BusType,
+    pub media_type: MediaType,
+    pub profile: DeviceProfile,
+    pub patterns: Vec<PatternType>,
+    pub chunk_size_bytes: usize,
+    pub max_file_size_mb: Option<u64>,
+    pub reason: String,
+}
+
 /// Bestimmt das empfohlene Geräte-Profil anhand von Bus-Typ und Medientyp.
 pub fn recommend_profile(volume: &VolumeInfo) -> DeviceProfile {
     match (volume.bus_type, volume.media_type) {
@@ -131,6 +145,105 @@ pub fn recommend_profile(volume: &VolumeInfo) -> DeviceProfile {
         (_, MediaType::Ssd) => DeviceProfile::Ssd,
         (_, MediaType::Hdd) => DeviceProfile::Hdd,
         _ => DeviceProfile::Ssd,
+    }
+}
+
+/// Gibt eine menschenlesbare Laufwerksbezeichnung für UI und CLI zurück.
+pub fn drive_type_label(volume: &VolumeInfo) -> String {
+    match (volume.bus_type, volume.media_type) {
+        (BusType::Usb, MediaType::Ssd) => "USB-SSD".to_string(),
+        (BusType::Usb, MediaType::Hdd) => "USB-HDD".to_string(),
+        (BusType::Usb, _) => "USB-Laufwerk".to_string(),
+        (BusType::SdMmc, _) => "SD/MMC-Karte".to_string(),
+        (BusType::Nvme, _) => "NVMe SSD".to_string(),
+        (BusType::Sata, MediaType::Ssd) => "SATA SSD".to_string(),
+        (BusType::Sata, MediaType::Hdd) => "SATA HDD".to_string(),
+        (BusType::Sas, MediaType::Ssd) => "SAS SSD".to_string(),
+        (BusType::Sas, MediaType::Hdd) => "SAS HDD".to_string(),
+        (BusType::Virtual, _) => "Virtuelles Laufwerk".to_string(),
+        (_, MediaType::Ssd) => "SSD".to_string(),
+        (_, MediaType::Hdd) => "HDD".to_string(),
+        (bus, _) if bus != BusType::Unknown => format!("{}-Laufwerk", bus.display_name()),
+        _ => "Unbekanntes Laufwerk".to_string(),
+    }
+}
+
+/// Erzeugt eine vollständige Muster-Empfehlung samt Begründung für das erkannte Laufwerk.
+pub fn recommend_patterns_for_volume(volume: &VolumeInfo) -> PatternRecommendation {
+    let preset = DeviceProfile::Auto.preset(volume);
+    let drive_label = drive_type_label(volume);
+    let reason = match (volume.bus_type, volume.media_type) {
+        (BusType::Usb, _) | (BusType::SdMmc, _) => {
+            "USB-/Wechsellaufwerk erkannt – 1× Random erkennt zuverlässig Fake-Kapazitäten und schont Flash-Speicher (8 MB Chunks)."
+        }
+        (BusType::Nvme, _) | (_, MediaType::Ssd) => {
+            "SSD/NVMe erkannt – 1× Random spart ~80 % TBW und umgeht Controller-Kompression sowie Zero-Page-Optimierung."
+        }
+        (_, MediaType::Hdd) => {
+            "Klassische Magnetplatte (HDD) erkannt – 4 deterministische Bitmuster (0x00, 0xFF, 0xAA, 0x55) prüfen alle Magnetisierungszustände."
+        }
+        _ => {
+            "Laufwerkstyp nicht eindeutig erkennbar – 1× Random wird als sicherer, flash-schonender Standard empfohlen."
+        }
+    }
+    .to_string();
+
+    PatternRecommendation {
+        drive_label,
+        filesystem: volume.filesystem.clone(),
+        bus_type: volume.bus_type,
+        media_type: volume.media_type,
+        profile: preset.profile,
+        patterns: preset.patterns,
+        chunk_size_bytes: preset.chunk_size_bytes,
+        max_file_size_mb: preset.max_file_size_mb,
+        reason,
+    }
+}
+
+/// Prüft, ob die gewählten Muster vom erkannten Laufwerkstyp abweichen.
+///
+/// Gibt `Some(Hinweis)` zurück, wenn eine Anpassung sinnvoll ist, sonst `None`.
+pub fn evaluate_pattern_selection(volume: &VolumeInfo, selected: &[PatternType]) -> Option<String> {
+    if selected.is_empty() {
+        return None;
+    }
+
+    match (volume.bus_type, volume.media_type) {
+        (BusType::Usb, _) | (BusType::SdMmc, _) => {
+            if !selected.contains(&PatternType::Random) || selected.len() > 1 {
+                Some(
+                    "Für USB-/Wechsellaufwerke wird 1× Random (RND) empfohlen: es erkennt Fake-Kapazitäten zuverlässig und vermeidet unnötigen Flash-Verschleiß."
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        (BusType::Nvme, _) | (_, MediaType::Ssd) => {
+            if !selected.contains(&PatternType::Random) || selected.len() > 1 {
+                Some(
+                    "Für SSD/NVMe-Laufwerke wird 1× Random (RND) empfohlen: es spart ~80 % TBW und umgeht Controller-Kompression sowie Zero-Page-Optimierung."
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        (_, MediaType::Hdd) => {
+            let has_all_hdd_patterns = DEFAULT_GUI_PATTERNS
+                .iter()
+                .all(|pat| selected.contains(pat));
+            if !has_all_hdd_patterns {
+                Some(
+                    "Für klassische Festplatten (HDD) werden alle 4 deterministischen Bitmuster (0x00, 0xFF, 0xAA, 0x55) empfohlen."
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -184,5 +297,94 @@ mod tests {
         assert_eq!(DeviceProfile::from_str_name("hdd"), Some(DeviceProfile::Hdd));
         assert_eq!(DeviceProfile::from_str_name("usb"), Some(DeviceProfile::Usb));
         assert_eq!(DeviceProfile::from_str_name("invalid"), None);
+    }
+
+    #[test]
+    fn test_drive_type_label_and_recommendation() {
+        let nvme = VolumeInfo {
+            filesystem: Some("NTFS".to_string()),
+            bus_type: BusType::Nvme,
+            media_type: MediaType::Ssd,
+            max_file_size_bytes: None,
+        };
+        assert_eq!(drive_type_label(&nvme), "NVMe SSD");
+        let rec_nvme = recommend_patterns_for_volume(&nvme);
+        assert_eq!(rec_nvme.patterns, vec![PatternType::Random]);
+        assert_eq!(rec_nvme.profile, DeviceProfile::Ssd);
+        assert!(rec_nvme.reason.contains("TBW"));
+
+        let sata_ssd = VolumeInfo {
+            filesystem: Some("ext4".to_string()),
+            bus_type: BusType::Sata,
+            media_type: MediaType::Ssd,
+            max_file_size_bytes: None,
+        };
+        assert_eq!(drive_type_label(&sata_ssd), "SATA SSD");
+        assert_eq!(recommend_patterns_for_volume(&sata_ssd).patterns, vec![PatternType::Random]);
+
+        let sata_hdd = VolumeInfo {
+            filesystem: Some("NTFS".to_string()),
+            bus_type: BusType::Sata,
+            media_type: MediaType::Hdd,
+            max_file_size_bytes: None,
+        };
+        assert_eq!(drive_type_label(&sata_hdd), "SATA HDD");
+        let rec_hdd = recommend_patterns_for_volume(&sata_hdd);
+        assert_eq!(rec_hdd.patterns, DEFAULT_GUI_PATTERNS.to_vec());
+        assert!(rec_hdd.reason.contains("Magnetplatte"));
+
+        let usb_fat32 = VolumeInfo {
+            filesystem: Some("FAT32".to_string()),
+            bus_type: BusType::Usb,
+            media_type: MediaType::Unknown,
+            max_file_size_bytes: Some(crate::disk_info::FAT32_MAX_FILE_SIZE_BYTES),
+        };
+        assert_eq!(drive_type_label(&usb_fat32), "USB-Laufwerk");
+        let rec_usb = recommend_patterns_for_volume(&usb_fat32);
+        assert_eq!(rec_usb.patterns, vec![PatternType::Random]);
+        assert_eq!(rec_usb.chunk_size_bytes, 8 * 1024 * 1024);
+        assert_eq!(rec_usb.max_file_size_mb, Some(2048));
+        assert!(rec_usb.reason.contains("Fake-Kapazitäten"));
+
+        let unknown = VolumeInfo::unknown();
+        assert_eq!(drive_type_label(&unknown), "Unbekanntes Laufwerk");
+        let rec_unknown = recommend_patterns_for_volume(&unknown);
+        assert_eq!(rec_unknown.patterns, vec![PatternType::Random]);
+        assert!(rec_unknown.reason.contains("nicht eindeutig"));
+    }
+
+    #[test]
+    fn test_evaluate_pattern_selection() {
+        let nvme = VolumeInfo {
+            filesystem: Some("NTFS".to_string()),
+            bus_type: BusType::Nvme,
+            media_type: MediaType::Ssd,
+            max_file_size_bytes: None,
+        };
+        assert!(evaluate_pattern_selection(&nvme, &[PatternType::Random]).is_none());
+        assert!(evaluate_pattern_selection(&nvme, &[PatternType::Zero]).is_some());
+        assert!(evaluate_pattern_selection(&nvme, &[PatternType::Zero, PatternType::Random]).is_some());
+
+        let usb = VolumeInfo {
+            filesystem: Some("exFAT".to_string()),
+            bus_type: BusType::Usb,
+            media_type: MediaType::Unknown,
+            max_file_size_bytes: None,
+        };
+        assert!(evaluate_pattern_selection(&usb, &[PatternType::Random]).is_none());
+        assert!(evaluate_pattern_selection(&usb, &DEFAULT_GUI_PATTERNS).is_some());
+
+        let hdd = VolumeInfo {
+            filesystem: Some("NTFS".to_string()),
+            bus_type: BusType::Sata,
+            media_type: MediaType::Hdd,
+            max_file_size_bytes: None,
+        };
+        assert!(evaluate_pattern_selection(&hdd, &DEFAULT_GUI_PATTERNS).is_none());
+        assert!(evaluate_pattern_selection(&hdd, &[PatternType::Random]).is_some());
+
+        let unknown = VolumeInfo::unknown();
+        assert!(evaluate_pattern_selection(&unknown, &[PatternType::Zero]).is_none());
+        assert!(evaluate_pattern_selection(&unknown, &[PatternType::Random]).is_none());
     }
 }

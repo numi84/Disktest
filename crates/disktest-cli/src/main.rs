@@ -7,12 +7,12 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use disktest_core::{
-    check_path_for_session, default_user_log_dir, format_bytes, format_duration,
-    format_speed_mbps, get_disk_info_summary, get_disk_space, get_volume_info,
-    list_available_drives, query_drive_health, run_fake_capacity_probe, scan_drives_for_sessions,
-    AppSettings, DeviceProfile, FileAnalyzer, FileManager, PatternType, ProbeConfig, ScanDepth,
-    ScannedSession, SessionManager, TestConfig, TestEngine, TestEvent, DEFAULT_CHUNK_SIZE,
-    PATTERN_SEQUENCE,
+    check_path_for_session, default_user_log_dir, evaluate_pattern_selection, format_bytes,
+    format_duration, format_speed_mbps, get_disk_info_summary, get_disk_space, get_volume_info,
+    list_available_drives, query_drive_health, recommend_patterns_for_volume,
+    run_fake_capacity_probe, scan_drives_for_sessions, AppSettings, DeviceProfile, FileAnalyzer,
+    FileManager, PatternType, ProbeConfig, ScanDepth, ScannedSession, SessionManager, TestConfig,
+    TestEngine, TestEvent, DEFAULT_CHUNK_SIZE, PATTERN_SEQUENCE,
 };
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
@@ -70,6 +70,9 @@ enum Commands {
         /// Überschreibt vorhandene Testdateien/Sessions ohne Rückfrage
         #[arg(long)]
         force: bool,
+        /// Zeigt Laufwerkserkennung & Muster-Empfehlung vor Teststart und fragt nach Bestätigung
+        #[arg(long)]
+        confirm: bool,
         /// Strukturierte NDJSON-Ausgabe statt Fortschrittsbalken
         #[arg(long)]
         json: bool,
@@ -273,6 +276,7 @@ fn try_main() -> Result<ExitCode> {
             no_direct_io,
             resume,
             force,
+            confirm,
             json,
         } => cmd_run(
             target_path,
@@ -288,6 +292,7 @@ fn try_main() -> Result<ExitCode> {
             no_direct_io,
             resume,
             force,
+            confirm,
             json,
         ),
 
@@ -412,6 +417,7 @@ fn cmd_run(
     no_direct_io: bool,
     resume: bool,
     force: bool,
+    confirm: bool,
     json: bool,
 ) -> Result<ExitCode> {
     if !target_path.exists() || !target_path.is_dir() {
@@ -462,7 +468,7 @@ fn cmd_run(
     let file_size_bytes = effective_file_size_mb
         .checked_mul(1024 * 1024)
         .context("Dateigröße läuft über.")?;
-    let chunk_size = match chunk_size_mb {
+    let mut chunk_size = match chunk_size_mb {
         Some(mb) => mb
             .checked_mul(1024 * 1024)
             .context("Chunk-Größe läuft über.")?,
@@ -475,22 +481,87 @@ fn cmd_run(
         );
     }
 
-    let selected_patterns = match patterns_raw {
+    let mut selected_patterns = match patterns_raw {
         Some(raw) => parse_patterns(raw)?,
         None => preset.patterns.clone(),
     };
+    let rec = recommend_patterns_for_volume(&volume);
+    let rec_codes = rec
+        .patterns
+        .iter()
+        .map(|p| p.as_code())
+        .collect::<Vec<_>>()
+        .join(",");
+    let selected_codes = selected_patterns
+        .iter()
+        .map(|p| p.as_code())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mismatch_advice = evaluate_pattern_selection(&volume, &selected_patterns);
+
     if !json {
         println!(
-            "Profil: {} | Laufwerk: {} | Chunk: {} | Muster: {}",
-            preset.profile.display_name(),
-            volume.short_badge(),
-            format_bytes(chunk_size as u64),
-            selected_patterns
-                .iter()
-                .map(|p| p.as_code())
-                .collect::<Vec<_>>()
-                .join(",")
+            "Laufwerk:   {} ({})",
+            rec.drive_label,
+            volume.short_badge()
         );
+        println!(
+            "Empfehlung: {} (Profil: {}, Chunk: {}) – {}",
+            rec_codes,
+            rec.profile.as_code(),
+            format_bytes(rec.chunk_size_bytes as u64),
+            rec.reason
+        );
+        println!(
+            "Auswahl:    {} (Profil: {}, Chunk: {})",
+            selected_codes,
+            preset.profile.display_name(),
+            format_bytes(chunk_size as u64)
+        );
+        if let Some(ref advice) = mismatch_advice {
+            println!("Hinweis:    {advice}");
+        }
+    }
+
+    if confirm && !json {
+        if mismatch_advice.is_some() {
+            print!(
+                "Empfohlenes Muster ({rec_codes}) statt ({selected_codes}) übernehmen? [J=Empfehlung / n=Aktuelle behalten / a=Abbrechen]: "
+            );
+            io::stdout().flush()?;
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer)?;
+            let ans = answer.trim().to_ascii_lowercase();
+            match ans.as_str() {
+                "" | "j" | "ja" | "y" | "yes" => {
+                    selected_patterns = rec.patterns.clone();
+                    if chunk_size_mb.is_none() && file_size_bytes >= rec.chunk_size_bytes as u64 {
+                        chunk_size = rec.chunk_size_bytes;
+                    }
+                    println!("Empfehlung übernommen: {rec_codes}");
+                }
+                "n" | "nein" | "k" => {
+                    println!("Aktuelle Auswahl beibehalten: {selected_codes}");
+                }
+                _ => {
+                    println!("Abgebrochen.");
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
+        } else {
+            print!(
+                "Test mit erkanntem Laufwerkstyp ({}) und Muster ({selected_codes}) starten? [J/n]: ",
+                rec.drive_label
+            );
+            io::stdout().flush()?;
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer)?;
+            let ans = answer.trim().to_ascii_lowercase();
+            if !matches!(ans.as_str(), "" | "j" | "ja" | "y" | "yes") {
+                println!("Abgebrochen.");
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
     }
 
     let fm = FileManager::new(&target_path, file_size_bytes, None)?;
@@ -1195,10 +1266,16 @@ fn cmd_info(target_path: Option<PathBuf>, json: bool) -> Result<ExitCode> {
                 summary.bus_type.display_name(),
                 summary.media_type.display_name()
             );
+            println!("Typ:          {}", summary.drive_type_label);
             println!(
                 "Profil (Empf.): {}",
                 summary.recommended_profile.display_name()
             );
+            println!(
+                "Empf. Muster: {}",
+                summary.recommended_patterns.join(", ")
+            );
+            println!("Begründung:   {}", summary.recommendation_reason);
             println!(
                 "Beschreibbar: {}",
                 if summary.writable { "Ja" } else { "Nein" }
@@ -1225,14 +1302,15 @@ fn cmd_info(target_path: Option<PathBuf>, json: bool) -> Result<ExitCode> {
         println!("Verfügbare Laufwerke ({}):", summaries.len());
         for s in summaries {
             println!(
-                "  {:<6} {:<6} {:<5} {:<4} Frei: {:>10} / {:>10}  (Empf.: {})",
+                "  {:<6} {:<6} {:<5} {:<4} Frei: {:>10} / {:>10}  (Empf.: {} [{}])",
                 s.path,
                 s.filesystem.as_deref().unwrap_or("-"),
                 s.bus_type.display_name(),
                 s.media_type.display_name(),
                 s.free_formatted,
                 s.total_formatted,
-                s.recommended_profile.as_code()
+                s.recommended_profile.as_code(),
+                s.recommended_patterns.join(",")
             );
         }
     }

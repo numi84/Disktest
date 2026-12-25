@@ -1,5 +1,6 @@
 use disktest_core::{
-    DeviceProfile, LogLevel, TestState, ThemeMode, ALL_PROFILES, PATTERN_SEQUENCE,
+    evaluate_pattern_selection, recommend_patterns_for_volume, DeviceProfile, LogLevel, TestState,
+    ThemeMode, ALL_PROFILES, PATTERN_SEQUENCE,
 };
 use egui::{Color32, Context, ProgressBar, RichText, ScrollArea, Ui};
 
@@ -301,6 +302,7 @@ fn render_config_section(app: &mut DiskTestApp, ui: &mut Ui) {
                 .add_enabled(can_edit_patterns, egui::Button::new("Alle auswählen"))
                 .clicked()
             {
+                app.patterns_manually_overridden = true;
                 app.selected_patterns = PATTERN_SEQUENCE.into_iter().collect();
                 app.push_pattern_update_if_paused();
             }
@@ -311,6 +313,44 @@ fn render_config_section(app: &mut DiskTestApp, ui: &mut Ui) {
                 app.try_deselect_all_patterns();
             }
         });
+
+        // Empfehlungsbanner anhand des erkannten Laufwerkstyps
+        if !app.target_path.is_empty() && is_idle && !app.resume_mode {
+            let rec = recommend_patterns_for_volume(&app.volume_info);
+            let rec_codes: Vec<&str> = rec.patterns.iter().map(|p| p.as_code()).collect();
+            let current = app.ordered_selected_patterns();
+            let advice = evaluate_pattern_selection(&app.volume_info, &current);
+
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(hint) = advice {
+                    ui.label(
+                        RichText::new(format!(
+                            "Erkannt: {} – Empfehlung: {} (aktuell abweichend)",
+                            rec.drive_label,
+                            rec_codes.join(", ")
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(253, 126, 20)),
+                    )
+                    .on_hover_text(hint);
+                    if ui.small_button("Empfehlung übernehmen").clicked() {
+                        app.apply_recommended_patterns();
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "Erkannt: {} – Empfohlenes Muster aktiv ({})",
+                            rec.drive_label,
+                            rec_codes.join(", ")
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(40, 167, 69)),
+                    )
+                    .on_hover_text(rec.reason);
+                }
+            });
+        }
     });
 }
 

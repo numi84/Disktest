@@ -42,8 +42,52 @@ pub fn get_sector_size(_path: &Path) -> u32 {
     4096
 }
 
-pub fn get_volume_info(_path: &Path) -> VolumeInfo {
-    VolumeInfo::unknown()
+pub fn get_volume_info(path: &Path) -> VolumeInfo {
+    #[cfg(target_os = "linux")]
+    {
+        use std::fs;
+        use crate::disk_info::{
+            classify_linux_volume, linux_base_block_device, parse_proc_mounts_entry,
+        };
+
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical_str = canonical.to_string_lossy();
+        let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
+            return VolumeInfo::unknown();
+        };
+        let Some((device, fstype)) = parse_proc_mounts_entry(&mounts, &canonical_str) else {
+            return VolumeInfo::unknown();
+        };
+
+        let base_dev = linux_base_block_device(&device);
+        let (sysfs_link, rotational) = if let Some(ref dev) = base_dev {
+            let block_path = format!("/sys/block/{dev}");
+            let link = fs::canonicalize(&block_path)
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+                .or_else(|| {
+                    fs::read_link(&block_path)
+                        .ok()
+                        .map(|p| p.to_string_lossy().to_string())
+                });
+            let rot = fs::read_to_string(format!("{block_path}/queue/rotational")).ok();
+            (link, rot)
+        } else {
+            (None, None)
+        };
+
+        classify_linux_volume(
+            Some(&fstype),
+            base_dev.as_deref(),
+            sysfs_link.as_deref(),
+            rotational.as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        VolumeInfo::unknown()
+    }
 }
 
 pub fn is_direct_io_available() -> bool {
