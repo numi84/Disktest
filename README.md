@@ -14,27 +14,34 @@ Disktest/
 └── crates/
     ├── disktest-core/          # Geteilte Kernbibliothek
     │   └── src/
-    │       ├── engine.rs       # Test-Engine (Schreiben/Verifizieren, Pause/Resume, Direct I/O)
+    │       ├── engine.rs       # Test-Engine (Schreiben/Verifizieren, Double-Buffering, Direct I/O, adaptives Timeout)
     │       ├── patterns.rs     # Muster: 0x00, 0xFF, 0xAA, 0x55, Random (ChaCha8Rng mit Seed)
+    │       ├── profiles.rs     # Geräte-Profile (Auto, SSD/NVMe, HDD, USB)
+    │       ├── health.rs       # NVMe Health-/SMART-Snapshot (Vorher/Nachher)
+    │       ├── probe.rs        # Schneller Fake-Kapazitätstest (Wrap-Around / Null-Seiten)
     │       ├── file_manager.rs # Dynamische Dateinamen (disktest_001.dat bis 6-stellig) & Migration
     │       ├── file_analyzer.rs# Muster-Erkennung, Kategorisierung, Lückenfüllung & Expansion
     │       ├── session.rs      # Atomare JSON-Session-Persistenz (kompatibel mit v1) & Laufwerk-Scan
     │       ├── settings.rs     # Persistente Benutzereinstellungen (settings.json)
-    │       ├── disk_info.rs    # Laufwerksinformationen & Formatierung
+    │       ├── disk_info.rs    # Laufwerks-, Bus- (NVMe/SATA/USB) & FAT32-Erkennung
     │       ├── logger.rs       # Datei-Logger (disktest_YYYYMMDD_HHMMSS.log)
     │       ├── error.rs        # Typisierte Fehler (thiserror)
-    │       └── platform/       # Windows (FILE_FLAG_NO_BUFFERING, Cache-Flush) & POSIX
+    │       └── platform/       # Windows (FILE_FLAG_NO_BUFFERING Read/Write, IOCTL) & POSIX
     ├── disktest-cli/           # Kommandozeilen-Programm (`disktest`)
     └── disktest-gui/           # Desktop-GUI (`disktest-gui`, egui/eframe + rfd)
 ```
 
 ## Features
 
+- **Geräte-Profile (`auto` / `ssd` / `hdd` / `usb`):** Erkennt `NVMe`/`SATA`/`USB` und `SSD`/`HDD` automatisch; `ssd` und `usb` nutzen standardmäßig schonendes 1× `Random` (spart ~80 % TBW, erkennt Fake-Sticks); `usb` verwendet 8-MB-Chunks
+- **Dateisystem- & FAT32-Schutz:** Erkennt u. a. `NTFS`, `exFAT`, `FAT32` und begrenzt die Dateigröße auf FAT32 automatisch auf ≤ 2 GB (4-GB-Limit)
+- **Direct I/O (Lesen & Schreiben) + Double-Buffering:** Sektor-ausgerichtete `AlignedBuffer` für `FILE_FLAG_NO_BUFFERING` beim Lesen und Schreiben sowie Producer-Consumer-Pipelining für hohe NVMe-Durchsätze
+- **Adaptives Slow-I/O-Timeout & Chunk-Auswahl:** Wählbare Chunk-Größe (`4`–`64 MB`) in CLI & GUI sowie dynamisch skalierende Timeout-Schwelle gegen Falsch-Warnungen auf USB-2.0-Sticks
+- **NVMe-Health-/SMART-Snapshot:** Optionales Auslesen von Temperatur, Available Spare, Percentage Used und Media Errors vor und nach dem Test (ohne Admin-Rechte, sauberer Fallback auf USB)
+- **Fake-Kapazitäts-Schnelltest (`probe`):** Erkennt Wrap-Around und Null-Seiten deutlich schneller als ein Volltest
 - **5 Testmuster:** `0x00`, `0xFF`, `0xAA`, `0x55`, `Random` (reproduzierbar via `ChaCha8Rng`-Seed inkl. O(1)-Sprung bei Resume)
-- **Direct I/O & Cache-Flush:** Unter Windows `FILE_FLAG_NO_BUFFERING` + sektor-ausgerichtete Buffer (`AlignedBuffer`), `K32EmptyWorkingSet` + `FlushFileBuffers`; unter Linux `posix_fadvise(POSIX_FADV_DONTNEED)`
-- **Pause/Resume & atomare Sessions:** Speichert `disktest_session.json` atomar (`.tmp` + `sync_all` + `rename`), kompatibel mit dem bisherigen Format (Version 1)
-- **Automatische Recovery:** Erkennung verwaister Testdateien, Kategorisierung (vollständig / zu klein / beschädigt), Datei-Expansion und automatisches Füllen von Lücken
-- **CLI & GUI:** Beide Oberflächen nutzen dieselbe `disktest-core`-Engine
+- **Pause/Resume & atomare Sessions:** Speichert `disktest_session.json` atomar (`.tmp` + `sync_all` + `rename`), kompatibel mit Version 1
+- **Automatische Recovery:** Erkennung verwaister Testdateien, Kategorisierung, Datei-Expansion und Lückenfüllung
 
 ## Voraussetzungen
 
@@ -74,13 +81,21 @@ Tastenkürzel in der GUI:
 ## CLI-Verwendung
 
 ```powershell
-# Verfügbare Laufwerke oder Details zu einem Pfad anzeigen
+# Verfügbare Laufwerke (inkl. Dateisystem, Bus, Medientyp & empfohlenem Profil) anzeigen
 disktest info
 disktest info D:\ --json
 
-# Neuen Test starten (50 GB, 1 GB Dateien, alle 5 Muster)
+# Neuen Test mit automatischer Profil-Erkennung (SSD/NVMe, HDD, USB) starten
+disktest run D:\ --size-gb 50
+
+# Explizites Profil oder eigene Muster / Chunk-Größe / Timeout angeben
+disktest run D:\ --profile ssd --size-gb 50
+disktest run E:\ --profile usb --whole-drive --io-timeout-secs 60
 # Hinweis: In PowerShell die Musterliste in Anführungszeichen setzen
 disktest run D:\ --size-gb 50 --file-size-mb 1024 --patterns '00,ff,aa,55,rnd'
+
+# Schneller Fake-Kapazitätstest (erkennt Wrap-Around / Null-Seiten)
+disktest probe E:\ --size-gb 1 --block-size-mb 1
 
 # Ganzes Laufwerk testen und Logs im Benutzerordner ablegen
 disktest run D:\ --whole-drive --log-in-userdir

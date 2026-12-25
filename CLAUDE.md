@@ -6,7 +6,7 @@ DiskTest ist eine Desktop- und CLI-Anwendung für nicht-destruktive Festplattent
 
 ## Architektur (Cargo Workspace)
 
-- `crates/disktest-core`: Geteilte Library (`patterns`, `platform`, `disk_info`, `file_manager`, `file_analyzer`, `session`, `settings`, `logger`, `error`, `engine`)
+- `crates/disktest-core`: Geteilte Library (`patterns`, `profiles`, `health`, `probe`, `platform`, `disk_info`, `file_manager`, `file_analyzer`, `session`, `settings`, `logger`, `error`, `engine`)
 - `crates/disktest-cli`: CLI-Binary `disktest` (`clap`, `indicatif`, `ctrlc`, NDJSON-Option `--json`)
 - `crates/disktest-gui`: GUI-Binary `disktest-gui` (`eframe` / `egui` 0.31, `rfd` für native Ordnerdialoge, System/Hell/Dunkel-Theme)
 

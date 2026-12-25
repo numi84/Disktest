@@ -16,6 +16,97 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
     let mut action_after: Option<PostDialogAction> = None;
 
     match dialog {
+        ActiveDialog::Probe(mut state) => {
+            egui::Window::new("Fake-Kapazitäts-Schnelltest")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(480.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "Schreibt eindeutig markierte Stichproben-Blöcke und prüft nach Cache-Flush\n\
+                         auf Wrap-Around oder Null-Seiten (analog zu f3probe).",
+                    );
+                    ui.add_space(8.0);
+                    let max_gb = app.max_available_gb.max(0.1);
+                    ui.add_enabled(
+                        !state.running,
+                        egui::Slider::new(&mut state.size_gb, 0.05..=max_gb)
+                            .fixed_decimals(2)
+                            .suffix(" GB"),
+                    );
+
+                    if state.running {
+                        ui.add_space(6.0);
+                        ui.label(format!("{} | {}", state.phase, state.speed_text));
+                        ui.add(
+                            ProgressBar::new((state.percent / 100.0).clamp(0.0, 1.0))
+                                .show_percentage(),
+                        );
+                    }
+
+                    if let Some(ref err) = state.error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).color(Color32::from_rgb(220, 53, 69)));
+                    }
+
+                    if let Some(ref res) = state.result {
+                        ui.add_space(8.0);
+                        let color = if res.suspected_fake || res.corrupted_blocks > 0 {
+                            Color32::from_rgb(220, 53, 69)
+                        } else {
+                            Color32::from_rgb(40, 167, 69)
+                        };
+                        let headline = if res.suspected_fake {
+                            "VERDACHT AUF FAKE-KAPAZITÄT!"
+                        } else if res.cancelled {
+                            "Abgebrochen"
+                        } else if res.corrupted_blocks > 0 {
+                            "Fehler gefunden"
+                        } else {
+                            "OK – keine Anzeichen für Fake-Kapazität"
+                        };
+                        ui.label(RichText::new(headline).strong().color(color));
+                        ui.label(format!(
+                            "Geprüft: {} | OK: {} | Null: {} | Wrap: {} | Fehler: {} | Dauer: {}",
+                            format_bytes(res.bytes_tested),
+                            res.ok_blocks,
+                            res.zeroed_blocks,
+                            res.wrapped_blocks,
+                            res.corrupted_blocks,
+                            format_duration(res.elapsed_seconds)
+                        ));
+                        if let Some(real) = res.estimated_real_bytes {
+                            ui.label(format!(
+                                "Geschätzte echte Kapazität: ~{}",
+                                format_bytes(real)
+                            ));
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    let mut keep = true;
+                    ui.horizontal(|ui| {
+                        if !state.running {
+                            if ui.button("Starten").clicked() {
+                                action_after = Some(PostDialogAction::StartProbe(state.size_gb));
+                            }
+                            if ui.button("Schließen").clicked() {
+                                keep = false;
+                            }
+                        } else if ui.button("Abbrechen").clicked() {
+                            action_after = Some(PostDialogAction::CancelProbe);
+                        }
+                    });
+
+                    next_dialog = if keep {
+                        Some(ActiveDialog::Probe(state))
+                    } else {
+                        None
+                    };
+                });
+        }
+
         ActiveDialog::DriveSelection {
             drives,
             mut selected,
@@ -545,6 +636,21 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
                     ui.label(format!("Dauer: {}", format_duration(summary.elapsed_seconds)));
                     ui.label(format!("Datenmenge: {}", format_bytes(summary.bytes_processed)));
                     ui.label(format!("Fehler: {}", summary.error_count));
+                    if let Some(ref snap) = summary.health_after {
+                        ui.label(format!("Health: {}", snap.summary_line()));
+                    }
+                    if let Some(ref delta) = summary.health_delta {
+                        if delta.new_media_errors > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "ACHTUNG: {} neue Media-Errors!",
+                                    delta.new_media_errors
+                                ))
+                                .color(Color32::from_rgb(220, 53, 69))
+                                .strong(),
+                            );
+                        }
+                    }
                     ui.label(format!("Log: {}", summary.log_path.display()));
                     ui.add_space(10.0);
                     if ui.button("OK").clicked() {
@@ -600,6 +706,8 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
 
     if let Some(action) = action_after {
         match action {
+            PostDialogAction::StartProbe(gb) => app.start_probe(gb, ctx),
+            PostDialogAction::CancelProbe => app.cancel_probe(),
             PostDialogAction::SelectDrive(path) => {
                 app.target_path = path.clone();
                 app.settings.set_last_path(&path);
@@ -669,6 +777,8 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
 }
 
 enum PostDialogAction {
+    StartProbe(f64),
+    CancelProbe,
     SelectDrive(String),
     OpenDriveSelection,
     OpenSession(ScannedSession),

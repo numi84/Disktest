@@ -1,5 +1,5 @@
 use disktest_core::{
-    LogLevel, TestState, ThemeMode, PATTERN_SEQUENCE,
+    DeviceProfile, LogLevel, TestState, ThemeMode, ALL_PROFILES, PATTERN_SEQUENCE,
 };
 use egui::{Color32, Context, ProgressBar, RichText, ScrollArea, Ui};
 
@@ -19,6 +19,10 @@ pub fn render_main_ui(app: &mut DiskTestApp, ctx: &Context) {
                 }
                 if ui.button("Nach Sessions scannen").clicked() {
                     app.start_startup_scan(Some(ctx.clone()));
+                    ui.close_menu();
+                }
+                if ui.button("Fake-Schnelltest (Probe)...").clicked() {
+                    app.open_probe_dialog();
                     ui.close_menu();
                 }
                 ui.separator();
@@ -160,9 +164,52 @@ fn render_config_section(app: &mut DiskTestApp, ui: &mut Ui) {
             );
         });
 
-        // Zeile 3: Freier Speicher, Ganzes Laufwerk, Dateigröße, Logs im Benutzerordner
+        // Zeile 3: Freier Speicher, Laufwerk-Badge, Profil, Ganzes Laufwerk, Dateigröße, Chunk, Logs
         ui.horizontal_wrapped(|ui| {
             ui.label(&app.free_space_label);
+            let badge = app.volume_info.short_badge();
+            if badge != "Unbekannt" {
+                ui.label(
+                    RichText::new(format!("[{badge}]"))
+                        .small()
+                        .color(if app.volume_info.is_fat32() {
+                            Color32::from_rgb(253, 126, 20)
+                        } else {
+                            Color32::from_rgb(100, 160, 220)
+                        }),
+                )
+                .on_hover_text(if app.volume_info.is_fat32() {
+                    "FAT32 erkannt: Maximale Dateigröße ist auf 2048 MB begrenzt (4-GB-Dateisystemgrenze)."
+                } else {
+                    "Erkanntes Dateisystem / Bus / Medientyp"
+                });
+            }
+            ui.separator();
+
+            ui.label("Profil:");
+            ui.add_enabled_ui(is_idle && !app.resume_mode, |ui| {
+                egui::ComboBox::from_id_salt("device_profile_combo")
+                    .selected_text(app.device_profile.display_name())
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for prof in ALL_PROFILES {
+                            let label = if prof == DeviceProfile::Auto {
+                                format!(
+                                    "Auto ({})",
+                                    app.volume_info.recommended_profile().as_code()
+                                )
+                            } else {
+                                prof.display_name().to_string()
+                            };
+                            if ui
+                                .selectable_label(app.device_profile == prof, label)
+                                .clicked()
+                            {
+                                app.apply_profile(prof);
+                            }
+                        }
+                    });
+            });
             ui.separator();
 
             if ui
@@ -179,20 +226,38 @@ fn render_config_section(app: &mut DiskTestApp, ui: &mut Ui) {
             ui.separator();
             ui.label("Dateigröße:");
             let old_mb = app.file_size_mb;
+            let max_mb = if app.volume_info.is_fat32() {
+                2048
+            } else {
+                10240
+            };
             ui.add_enabled(
                 can_edit_file_size,
                 egui::DragValue::new(&mut app.file_size_mb)
-                    .range(128..=10240)
+                    .range(128..=max_mb)
                     .speed(128.0)
                     .suffix(" MB"),
             );
             if app.file_size_mb != old_mb {
                 // Auf 128 MB Schritte runden (Minimum 128 MB)
                 let rounded = ((app.file_size_mb + 64) / 128).max(1) * 128;
-                app.file_size_mb = rounded.clamp(128, 10240);
+                app.file_size_mb = rounded.clamp(128, max_mb);
                 app.refresh_path_stats();
             }
             ui.label(format!("({:.2} GB)", app.file_size_mb as f64 / 1024.0));
+
+            ui.separator();
+            ui.label("Chunk:");
+            ui.add_enabled_ui(is_idle && !app.resume_mode, |ui| {
+                egui::ComboBox::from_id_salt("chunk_size_combo")
+                    .selected_text(format!("{} MB", app.chunk_size_mb))
+                    .width(72.0)
+                    .show_ui(ui, |ui| {
+                        for mb in [4usize, 8, 16, 32, 64] {
+                            ui.selectable_value(&mut app.chunk_size_mb, mb, format!("{mb} MB"));
+                        }
+                    });
+            });
 
             ui.separator();
             ui.add_enabled(
@@ -304,6 +369,17 @@ fn render_control_section(app: &mut DiskTestApp, ui: &mut Ui, ctx: &Context) {
                 app.dialog = Some(ActiveDialog::StopConfirmation);
             }
 
+            if ui
+                .add_enabled(
+                    is_idle,
+                    egui::Button::new("🔍 Fake-Schnelltest").min_size(egui::vec2(145.0, 34.0)),
+                )
+                .on_hover_text("Prüft schnell auf Fake-Kapazitäten (Wrap-Around / Null-Seiten)")
+                .clicked()
+            {
+                app.open_probe_dialog();
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_delete = is_idle && app.existing_files_count > 0;
                 if ui
@@ -367,6 +443,15 @@ fn render_progress_section(app: &mut DiskTestApp, ui: &mut Ui) {
                 ui.label(&app.speed_text);
                 ui.end_row();
             });
+
+        if let Some(snap) = app.health_end.as_ref().or(app.health_start.as_ref()) {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Health: {}", snap.summary_line()))
+                    .small()
+                    .weak(),
+            );
+        }
 
         ui.add_space(6.0);
 

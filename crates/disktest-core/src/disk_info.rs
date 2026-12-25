@@ -5,6 +5,121 @@ use directories::UserDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DiskTestError, Result};
+use crate::profiles::{recommend_profile, DeviceProfile};
+
+/// Maximale Dateigröße unter FAT32 (4 GiB - 1 Byte).
+pub const FAT32_MAX_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024 - 1;
+/// Empfohlene maximale Dateigröße unter FAT32 (2 GiB für saubere Chunks).
+pub const FAT32_RECOMMENDED_MAX_FILE_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Bus-Typ eines Laufwerks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusType {
+    Nvme,
+    Sata,
+    Usb,
+    Sas,
+    Scsi,
+    Ata,
+    SdMmc,
+    Virtual,
+    #[default]
+    Unknown,
+}
+
+impl BusType {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            BusType::Nvme => "NVMe",
+            BusType::Sata => "SATA",
+            BusType::Usb => "USB",
+            BusType::Sas => "SAS",
+            BusType::Scsi => "SCSI",
+            BusType::Ata => "ATA",
+            BusType::SdMmc => "SD/MMC",
+            BusType::Virtual => "Virtual",
+            BusType::Unknown => "Unbekannt",
+        }
+    }
+}
+
+/// Medientyp eines Laufwerks (SSD vs. HDD).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaType {
+    Ssd,
+    Hdd,
+    #[default]
+    Unknown,
+}
+
+impl MediaType {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            MediaType::Ssd => "SSD",
+            MediaType::Hdd => "HDD",
+            MediaType::Unknown => "Unbekannt",
+        }
+    }
+}
+
+/// Dateisystem- und Hardware-Eigenschaften eines Ziel-Volumes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeInfo {
+    pub filesystem: Option<String>,
+    pub bus_type: BusType,
+    pub media_type: MediaType,
+    pub max_file_size_bytes: Option<u64>,
+}
+
+impl VolumeInfo {
+    pub fn unknown() -> Self {
+        Self {
+            filesystem: None,
+            bus_type: BusType::Unknown,
+            media_type: MediaType::Unknown,
+            max_file_size_bytes: None,
+        }
+    }
+
+    pub fn is_fat32(&self) -> bool {
+        self.filesystem
+            .as_deref()
+            .is_some_and(|fs| fs.eq_ignore_ascii_case("FAT32"))
+    }
+
+    pub fn recommended_profile(&self) -> DeviceProfile {
+        recommend_profile(self)
+    }
+
+    /// Kompaktes Badge für GUI/CLI (z. B. `"NTFS | NVMe | SSD"`).
+    pub fn short_badge(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref fs) = self.filesystem {
+            parts.push(fs.clone());
+        }
+        if self.bus_type != BusType::Unknown {
+            parts.push(self.bus_type.display_name().to_string());
+        }
+        if self.media_type != MediaType::Unknown {
+            parts.push(self.media_type.display_name().to_string());
+        }
+        if parts.is_empty() {
+            "Unbekannt".to_string()
+        } else {
+            parts.join(" | ")
+        }
+    }
+}
+
+/// Ermittelt Dateisystem, Bus-Typ und Medientyp eines Laufwerks (sauberer Fallback bei POSIX/Fehlern).
+pub fn get_volume_info(path: &Path) -> VolumeInfo {
+    if !path.exists() {
+        return VolumeInfo::unknown();
+    }
+    crate::platform::get_volume_info(path)
+}
 
 /// Speicherplatz-Informationen eines Laufwerks oder Verzeichnisses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +142,11 @@ pub struct DiskInfoSummary {
     pub total_formatted: String,
     pub free_formatted: String,
     pub used_formatted: String,
+    pub filesystem: Option<String>,
+    pub bus_type: BusType,
+    pub media_type: MediaType,
+    pub recommended_profile: DeviceProfile,
+    pub max_file_size_bytes: Option<u64>,
 }
 
 /// Ermittelt Speicherplatzinformationen für `path`.
@@ -253,6 +373,7 @@ pub fn format_duration(seconds: f64) -> String {
 /// Erstellt eine vollständige Zusammenfassung für einen Pfad.
 pub fn get_disk_info_summary(path: &Path) -> Result<DiskInfoSummary> {
     let space = get_disk_space(path)?;
+    let vol = get_volume_info(path);
     Ok(DiskInfoSummary {
         path: path.to_string_lossy().to_string(),
         exists: path.exists(),
@@ -264,6 +385,11 @@ pub fn get_disk_info_summary(path: &Path) -> Result<DiskInfoSummary> {
         total_formatted: format_bytes(space.total_bytes),
         free_formatted: format_bytes(space.free_bytes),
         used_formatted: format_bytes(space.used_bytes),
+        recommended_profile: vol.recommended_profile(),
+        filesystem: vol.filesystem,
+        bus_type: vol.bus_type,
+        media_type: vol.media_type,
+        max_file_size_bytes: vol.max_file_size_bytes,
     })
 }
 

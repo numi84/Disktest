@@ -8,8 +8,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use disktest_core::{
     check_path_for_session, default_user_log_dir, format_bytes, format_duration,
-    format_speed_mbps, get_disk_info_summary, get_disk_space, list_available_drives,
-    scan_drives_for_sessions, AppSettings, FileAnalyzer, FileManager, PatternType, ScanDepth,
+    format_speed_mbps, get_disk_info_summary, get_disk_space, get_volume_info,
+    list_available_drives, query_drive_health, run_fake_capacity_probe, scan_drives_for_sessions,
+    AppSettings, DeviceProfile, FileAnalyzer, FileManager, PatternType, ProbeConfig, ScanDepth,
     ScannedSession, SessionManager, TestConfig, TestEngine, TestEvent, DEFAULT_CHUNK_SIZE,
     PATTERN_SEQUENCE,
 };
@@ -33,21 +34,27 @@ enum Commands {
     Run {
         /// Zielverzeichnis / Laufwerk für Testdateien
         target_path: PathBuf,
+        /// Geräte-Profil (auto erkennt SSD/NVMe, HDD und USB automatisch)
+        #[arg(long, value_enum, default_value_t = CliDeviceProfile::Auto)]
+        profile: CliDeviceProfile,
         /// Zu testende Gesamtgröße in GB
         #[arg(long, conflicts_with = "whole_drive")]
         size_gb: Option<f64>,
         /// Nutzt den gesamten verfügbaren Speicher (inkl. vorhandener Testdateien)
         #[arg(long)]
         whole_drive: bool,
-        /// Größe einer einzelnen Testdatei in MB (Standard: 1024)
+        /// Größe einer einzelnen Testdatei in MB (Standard: 1024, max. 2048 bei FAT32)
         #[arg(long, default_value_t = 1024)]
         file_size_mb: u64,
-        /// Chunk-Größe in MB (Standard: 32)
-        #[arg(long, default_value_t = 32)]
-        chunk_size_mb: usize,
-        /// Komma-getrennte Testmuster (Standard bei neuem Test: 00,ff,aa,55,rnd)
+        /// Chunk-Größe in MB (Standard: vom Profil, z.B. 32 MB für SSD/HDD, 8 MB für USB)
+        #[arg(long)]
+        chunk_size_mb: Option<usize>,
+        /// Komma-getrennte Testmuster (überschreibt das Profil, z.B. 00,ff,aa,55,rnd)
         #[arg(long)]
         patterns: Option<String>,
+        /// Manuelle Warn-Schwelle für langsame Chunks in Sekunden (Standard: adaptiv)
+        #[arg(long)]
+        io_timeout_secs: Option<f64>,
         /// Eigenes Verzeichnis für Log-Dateien
         #[arg(long)]
         log_dir: Option<PathBuf>,
@@ -81,6 +88,9 @@ enum Commands {
         /// Optionale Anpassung der Muster (z.B. 00,ff,aa,55,rnd)
         #[arg(long)]
         patterns: Option<String>,
+        /// Manuelle Warn-Schwelle für langsame Chunks in Sekunden (Standard: adaptiv)
+        #[arg(long)]
+        io_timeout_secs: Option<f64>,
         /// Überspringt automatisches Füllen fehlender Dateien (Lücken)
         #[arg(long)]
         no_fill_gaps: bool,
@@ -94,6 +104,27 @@ enum Commands {
         #[arg(long)]
         no_direct_io: bool,
         /// Strukturierte NDJSON-Ausgabe
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Schneller Fake-Kapazitätstest (erkennt Wrap-Around & Null-Seiten)
+    Probe {
+        /// Zielverzeichnis / Laufwerk
+        target_path: PathBuf,
+        /// Zu prüfende Größe in GB (Standard: freier Speicher, max. 1 GB)
+        #[arg(long)]
+        size_gb: Option<f64>,
+        /// Blockgröße in MB (Standard: 1)
+        #[arg(long, default_value_t = 1)]
+        block_size_mb: usize,
+        /// Probe-Dateien nach Abschluss behalten
+        #[arg(long)]
+        keep_files: bool,
+        /// Deaktiviert Direct I/O
+        #[arg(long)]
+        no_direct_io: bool,
+        /// JSON-Ausgabe
         #[arg(long)]
         json: bool,
     },
@@ -185,6 +216,25 @@ enum CliScanDepth {
     Two,
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliDeviceProfile {
+    Auto,
+    Ssd,
+    Hdd,
+    Usb,
+}
+
+impl From<CliDeviceProfile> for DeviceProfile {
+    fn from(value: CliDeviceProfile) -> Self {
+        match value {
+            CliDeviceProfile::Auto => DeviceProfile::Auto,
+            CliDeviceProfile::Ssd => DeviceProfile::Ssd,
+            CliDeviceProfile::Hdd => DeviceProfile::Hdd,
+            CliDeviceProfile::Usb => DeviceProfile::Usb,
+        }
+    }
+}
+
 impl From<CliScanDepth> for ScanDepth {
     fn from(value: CliScanDepth) -> Self {
         match value {
@@ -211,11 +261,13 @@ fn try_main() -> Result<ExitCode> {
     match cli.command {
         Commands::Run {
             target_path,
+            profile,
             size_gb,
             whole_drive,
             file_size_mb,
             chunk_size_mb,
             patterns,
+            io_timeout_secs,
             log_dir,
             log_in_userdir,
             no_direct_io,
@@ -224,11 +276,13 @@ fn try_main() -> Result<ExitCode> {
             json,
         } => cmd_run(
             target_path,
+            profile.into(),
             size_gb,
             whole_drive,
             file_size_mb,
             chunk_size_mb,
             patterns.as_deref(),
+            io_timeout_secs,
             log_dir,
             log_in_userdir,
             no_direct_io,
@@ -242,6 +296,7 @@ fn try_main() -> Result<ExitCode> {
             size_gb,
             chunk_size_mb,
             patterns,
+            io_timeout_secs,
             no_fill_gaps,
             log_dir,
             log_in_userdir,
@@ -252,12 +307,22 @@ fn try_main() -> Result<ExitCode> {
             size_gb,
             chunk_size_mb,
             patterns.as_deref(),
+            io_timeout_secs,
             no_fill_gaps,
             log_dir,
             log_in_userdir,
             no_direct_io,
             json,
         ),
+
+        Commands::Probe {
+            target_path,
+            size_gb,
+            block_size_mb,
+            keep_files,
+            no_direct_io,
+            json,
+        } => cmd_probe(target_path, size_gb, block_size_mb, keep_files, no_direct_io, json),
 
         Commands::Analyze {
             target_path,
@@ -335,11 +400,13 @@ fn resolve_log_dir(log_dir: Option<PathBuf>, log_in_userdir: bool) -> Option<Pat
 #[allow(clippy::too_many_arguments)]
 fn cmd_run(
     target_path: PathBuf,
+    profile: DeviceProfile,
     size_gb: Option<f64>,
     whole_drive: bool,
     file_size_mb: u64,
-    chunk_size_mb: usize,
+    chunk_size_mb: Option<usize>,
     patterns_raw: Option<&str>,
+    io_timeout_secs: Option<f64>,
     log_dir: Option<PathBuf>,
     log_in_userdir: bool,
     no_direct_io: bool,
@@ -356,8 +423,9 @@ fn cmd_run(
         return cmd_resume(
             target_path,
             size_gb,
-            None,
+            chunk_size_mb,
             patterns_raw,
+            io_timeout_secs,
             false,
             log_dir,
             log_in_userdir,
@@ -373,19 +441,58 @@ fn cmd_run(
         );
     }
 
-    let file_size_bytes = file_size_mb
+    // Laufwerksinfo & Geräte-Profil auflösen
+    let volume = get_volume_info(&target_path);
+    let preset = profile.preset(&volume);
+    let effective_file_size_mb = if let Some(cap) = preset.max_file_size_mb {
+        if file_size_mb > cap {
+            if !json {
+                println!(
+                    "Hinweis: FAT32 erkannt – Dateigröße wird automatisch von {file_size_mb} MB auf {cap} MB begrenzt."
+                );
+            }
+            cap
+        } else {
+            file_size_mb
+        }
+    } else {
+        file_size_mb
+    };
+
+    let file_size_bytes = effective_file_size_mb
         .checked_mul(1024 * 1024)
         .context("Dateigröße läuft über.")?;
-    let chunk_size = chunk_size_mb
-        .checked_mul(1024 * 1024)
-        .context("Chunk-Größe läuft über.")?;
+    let chunk_size = match chunk_size_mb {
+        Some(mb) => mb
+            .checked_mul(1024 * 1024)
+            .context("Chunk-Größe läuft über.")?,
+        None => preset.chunk_size_bytes,
+    };
     if file_size_bytes < chunk_size as u64 {
         bail!(
-            "Dateigröße ({file_size_mb} MB) muss mindestens der Chunk-Größe ({chunk_size_mb} MB) entsprechen."
+            "Dateigröße ({effective_file_size_mb} MB) muss mindestens der Chunk-Größe ({} MB) entsprechen.",
+            chunk_size / (1024 * 1024)
         );
     }
 
-    let selected_patterns = parse_patterns(patterns_raw.unwrap_or("00,ff,aa,55,rnd"))?;
+    let selected_patterns = match patterns_raw {
+        Some(raw) => parse_patterns(raw)?,
+        None => preset.patterns.clone(),
+    };
+    if !json {
+        println!(
+            "Profil: {} | Laufwerk: {} | Chunk: {} | Muster: {}",
+            preset.profile.display_name(),
+            volume.short_badge(),
+            format_bytes(chunk_size as u64),
+            selected_patterns
+                .iter()
+                .map(|p| p.as_code())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+
     let fm = FileManager::new(&target_path, file_size_bytes, None)?;
 
     if !force && fm.files_exist() {
@@ -427,6 +534,7 @@ fn cmd_run(
     config.selected_patterns = selected_patterns;
     config.log_dir = resolve_log_dir(log_dir, log_in_userdir);
     config.use_direct_io = !no_direct_io;
+    config.io_timeout_warning_secs = io_timeout_secs;
 
     let mut settings = AppSettings::load();
     settings.set_last_path(target_path.to_string_lossy().to_string());
@@ -442,6 +550,7 @@ fn cmd_resume(
     size_gb: Option<f64>,
     chunk_size_mb: Option<usize>,
     patterns_raw: Option<&str>,
+    io_timeout_secs: Option<f64>,
     no_fill_gaps: bool,
     log_dir: Option<PathBuf>,
     log_in_userdir: bool,
@@ -511,6 +620,7 @@ fn cmd_resume(
     config.resume_session = Some(session);
     config.log_dir = resolve_log_dir(log_dir, log_in_userdir);
     config.use_direct_io = !no_direct_io;
+    config.io_timeout_warning_secs = io_timeout_secs;
 
     let mut settings = AppSettings::load();
     settings.add_recent_session(target_path.to_string_lossy().to_string());
@@ -647,6 +757,17 @@ fn run_engine_with_output(config: TestConfig, json: bool) -> Result<ExitCode> {
     println!("  Datenmenge:    {}", format_bytes(summary.bytes_processed));
     println!("  Geschw.:       {}", format_speed_mbps(summary.avg_speed_mbps));
     println!("  Fehler:        {}", summary.error_count);
+    if let Some(ref snap) = summary.health_after {
+        println!("  Health:        {}", snap.summary_line());
+    }
+    if let Some(ref delta) = summary.health_delta {
+        if let Some(dt) = delta.temp_delta_c {
+            println!("  Temp-Delta:    {dt:+} °C");
+        }
+        if delta.new_media_errors > 0 {
+            println!("  NEUE MEDIA-ERRORS: {}!", delta.new_media_errors);
+        }
+    }
     println!("  Log-Datei:     {}", summary.log_path.display());
     println!("============================================================");
 
@@ -820,6 +941,7 @@ fn cmd_recover(
             None,
             None,
             None,
+            None,
             true,
             None,
             false,
@@ -950,11 +1072,111 @@ fn cmd_scan(
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_probe(
+    target_path: PathBuf,
+    size_gb: Option<f64>,
+    block_size_mb: usize,
+    keep_files: bool,
+    no_direct_io: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    let block_size_bytes = block_size_mb
+        .checked_mul(1024 * 1024)
+        .context("Blockgröße läuft über.")?;
+    let probe_size_bytes = size_gb.map(|gb| (gb * 1024.0 * 1024.0 * 1024.0) as u64);
+
+    let cfg = ProbeConfig {
+        target_path: target_path.clone(),
+        probe_size_bytes,
+        block_size_bytes,
+        cleanup: !keep_files,
+        use_direct_io: !no_direct_io,
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_handler = cancel.clone();
+    let _ = ctrlc::set_handler(move || {
+        cancel_handler.store(true, Ordering::SeqCst);
+    });
+
+    let bar = if !json {
+        let b = ProgressBar::new(1000);
+        b.set_style(
+            ProgressStyle::with_template("Probe   [{bar:30.magenta/black}] {percent:>3}% | {msg}")?
+                .progress_chars("█▓░"),
+        );
+        Some(b)
+    } else {
+        None
+    };
+
+    let res = run_fake_capacity_probe(&cfg, &cancel, |p| {
+        if let Some(ref b) = bar {
+            let pct = if p.total_blocks > 0 {
+                (p.blocks_done as f64 / p.total_blocks as f64) * 1000.0
+            } else {
+                0.0
+            };
+            b.set_position(pct as u64);
+            b.set_message(format!(
+                "{} | {}/{} Blöcke | {}",
+                p.phase,
+                p.blocks_done,
+                p.total_blocks,
+                format_speed_mbps(p.speed_mbps)
+            ));
+        }
+    })?;
+
+    if let Some(b) = bar {
+        b.finish_and_clear();
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!("============================================================");
+        println!("Fake-Kapazitäts-Schnelltest: {}", target_path.display());
+        println!("  Geprüft:       {} ({} Blöcke)", format_bytes(res.bytes_tested), res.blocks_verified);
+        println!("  OK:            {}", res.ok_blocks);
+        println!("  Null-Blöcke:   {}", res.zeroed_blocks);
+        println!("  Wrap-Around:   {}", res.wrapped_blocks);
+        println!("  Beschädigt:    {}", res.corrupted_blocks);
+        println!("  Dauer:         {}", format_duration(res.elapsed_seconds));
+        if res.suspected_fake {
+            println!("  ERGEBNIS:      VERDACHT AUF FAKE-KAPAZITÄT!");
+            if let Some(real) = res.estimated_real_bytes {
+                println!("  Geschätzt echt: ~{}", format_bytes(real));
+            }
+        } else if res.cancelled {
+            println!("  ERGEBNIS:      Abgebrochen");
+        } else if res.corrupted_blocks > 0 {
+            println!("  ERGEBNIS:      FEHLER GEFUNDEN");
+        } else {
+            println!("  ERGEBNIS:      OK (keine Wrap-Around-/Null-Anzeichen)");
+        }
+        println!("============================================================");
+    }
+
+    if res.cancelled {
+        Ok(ExitCode::from(130))
+    } else if res.suspected_fake || res.corrupted_blocks > 0 {
+        Ok(ExitCode::from(2))
+    } else {
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 fn cmd_info(target_path: Option<PathBuf>, json: bool) -> Result<ExitCode> {
     if let Some(path) = target_path {
         let summary = get_disk_info_summary(&path)?;
+        let health = query_drive_health(&path);
         if json {
-            println!("{}", serde_json::to_string_pretty(&summary)?);
+            let mut val = serde_json::to_value(&summary)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("health".to_string(), serde_json::to_value(&health)?);
+            }
+            println!("{}", serde_json::to_string_pretty(&val)?);
         } else {
             println!("Pfad:         {}", summary.path);
             println!(
@@ -965,12 +1187,28 @@ fn cmd_info(target_path: Option<PathBuf>, json: bool) -> Result<ExitCode> {
                     .unwrap_or_else(|| "-".to_string())
             );
             println!(
+                "Dateisystem:  {}",
+                summary.filesystem.as_deref().unwrap_or("-")
+            );
+            println!(
+                "Bus / Medium: {} / {}",
+                summary.bus_type.display_name(),
+                summary.media_type.display_name()
+            );
+            println!(
+                "Profil (Empf.): {}",
+                summary.recommended_profile.display_name()
+            );
+            println!(
                 "Beschreibbar: {}",
                 if summary.writable { "Ja" } else { "Nein" }
             );
             println!("Gesamt:       {}", summary.total_formatted);
             println!("Belegt:       {}", summary.used_formatted);
             println!("Frei:         {}", summary.free_formatted);
+            if let Some(ref h) = health {
+                println!("Health:       {}", h.summary_line());
+            }
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -987,11 +1225,14 @@ fn cmd_info(target_path: Option<PathBuf>, json: bool) -> Result<ExitCode> {
         println!("Verfügbare Laufwerke ({}):", summaries.len());
         for s in summaries {
             println!(
-                "  {:<8} Frei: {:>10} / {:>10}  (beschreibbar: {})",
+                "  {:<6} {:<6} {:<5} {:<4} Frei: {:>10} / {:>10}  (Empf.: {})",
                 s.path,
+                s.filesystem.as_deref().unwrap_or("-"),
+                s.bus_type.display_name(),
+                s.media_type.display_name(),
                 s.free_formatted,
                 s.total_formatted,
-                if s.writable { "ja" } else { "nein" }
+                s.recommended_profile.as_code()
             );
         }
     }

@@ -145,3 +145,66 @@ fn test_cli_run_resume_preserves_saved_patterns_and_chunk_size() {
         .collect();
     assert_eq!(patterns_started, vec!["55".to_string()]);
 }
+
+#[test]
+fn test_cli_probe_json_and_profile_ssd() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().to_str().unwrap();
+
+    // 1. Probe 2 MB with 1 MB blocks
+    let probe_out = Command::new(bin_path())
+        .args([
+            "probe",
+            target,
+            "--size-gb",
+            "0.002",
+            "--block-size-mb",
+            "1",
+            "--no-direct-io",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        probe_out.status.success(),
+        "probe failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&probe_out.stdout),
+        String::from_utf8_lossy(&probe_out.stderr)
+    );
+    let probe_json: serde_json::Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    assert_eq!(probe_json["suspected_fake"], false);
+    assert_eq!(probe_json["ok_blocks"], 2);
+
+    // 2. Run with --profile ssd (must default to single RND pattern)
+    let run_out = Command::new(bin_path())
+        .args([
+            "run",
+            target,
+            "--profile",
+            "ssd",
+            "--size-gb",
+            "0.001",
+            "--file-size-mb",
+            "1",
+            "--chunk-size-mb",
+            "1",
+            "--no-direct-io",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "run --profile ssd failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let patterns_started: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| v["event"] == "pattern_changed")
+        .filter_map(|v| v["code"].as_str().map(String::from))
+        .collect();
+    assert_eq!(patterns_started, vec!["RND".to_string()]);
+}

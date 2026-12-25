@@ -1,24 +1,27 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::ptr::NonNull;
 
-#[cfg(windows)]
-mod windows;
+#[cfg(not(any(windows, unix)))]
+use crate::disk_info::VolumeInfo;
+
 #[cfg(unix)]
 mod posix;
-
 #[cfg(windows)]
-pub use windows::{
-    flush_file_cache, get_sector_size, is_critical_drive_error, is_direct_io_available,
-    is_disk_full_error, open_file_direct_read,
-};
+pub(crate) mod windows;
+
 #[cfg(unix)]
 pub use posix::{
-    flush_file_cache, get_sector_size, is_critical_drive_error, is_direct_io_available,
-    is_disk_full_error, open_file_direct_read,
+    flush_file_cache, get_sector_size, get_volume_info, is_critical_drive_error,
+    is_direct_io_available, is_disk_full_error, open_file_direct_read, open_file_direct_write,
+};
+#[cfg(windows)]
+pub use windows::{
+    flush_file_cache, get_sector_size, get_volume_info, is_critical_drive_error,
+    is_direct_io_available, is_disk_full_error, open_file_direct_read, open_file_direct_write,
 };
 
 #[cfg(not(any(windows, unix)))]
@@ -27,13 +30,27 @@ pub fn open_file_direct_read(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(any(windows, unix)))]
-pub fn flush_file_cache(_path: &Path) -> bool {
+pub fn open_file_direct_write(path: &Path, truncate: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(truncate)
+        .open(path)
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn flush_file_cache(_path: &Path, _direct_io_active: bool) -> bool {
     false
 }
 
 #[cfg(not(any(windows, unix)))]
 pub fn get_sector_size(_path: &Path) -> u32 {
     4096
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn get_volume_info(_path: &Path) -> VolumeInfo {
+    VolumeInfo::unknown()
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -74,14 +91,11 @@ impl AlignedBuffer {
 
         // SAFETY: layout.size() > 0 und alignment ist eine Zweierpotenz.
         let raw = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(raw)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "Allokation fehlgeschlagen"))?;
+        let ptr = NonNull::new(raw).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::OutOfMemory, "Allokation fehlgeschlagen")
+        })?;
 
-        Ok(Self {
-            ptr,
-            len,
-            layout,
-        })
+        Ok(Self { ptr, len, layout })
     }
 
     pub fn len(&self) -> usize {
@@ -146,9 +160,38 @@ pub fn open_read_direct_or_buffered(
     Ok((File::open(path)?, false))
 }
 
+/// Öffnet eine Datei zum Schreiben im Direct-I/O-Modus, falls `chunk_size` und `start_offset`
+/// sektor-ausgerichtet sind; fällt sonst sauber auf gepuffertes Schreiben zurück.
+pub fn open_write_direct_or_buffered(
+    path: &Path,
+    use_direct_io: bool,
+    truncate: bool,
+    chunk_size: usize,
+    start_offset: u64,
+) -> io::Result<(File, bool)> {
+    if use_direct_io && is_direct_io_available() {
+        let sector_size = get_sector_size(path) as u64;
+        let aligned = sector_size > 0
+            && (chunk_size as u64).is_multiple_of(sector_size)
+            && start_offset.is_multiple_of(sector_size);
+        if aligned {
+            if let Ok(file) = open_file_direct_write(path, truncate) {
+                return Ok((file, true));
+            }
+        }
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(truncate)
+        .open(path)?;
+    Ok((file, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     #[test]
     fn test_aligned_buffer_alignment() {
@@ -163,10 +206,8 @@ mod tests {
 
     #[test]
     fn test_open_read_direct_or_buffered_alignment_fallback() {
-        use std::io::Read;
         let dir = tempfile::tempdir().unwrap();
 
-        // Unaligned file length -> must fall back to buffered I/O and read cleanly
         let unaligned_path = dir.path().join("unaligned.dat");
         std::fs::write(&unaligned_path, vec![0xABu8; 1000]).unwrap();
         let (mut f, used_direct) =
@@ -176,7 +217,6 @@ mod tests {
         f.read_exact(&mut out).unwrap();
         assert!(out.iter().all(|&b| b == 0xAB));
 
-        // Aligned chunk, length and offset -> works with Direct I/O when available
         let aligned_path = dir.path().join("aligned.dat");
         std::fs::write(&aligned_path, vec![0xCDu8; 8192]).unwrap();
         let (mut f2, used_direct2) =
@@ -186,9 +226,40 @@ mod tests {
         f2.read_exact(&mut buf).unwrap();
         assert!(buf.iter().all(|&b| b == 0xCD));
 
-        // Unaligned start_offset -> must fall back to buffered I/O
         let (_, used_direct3) =
             open_read_direct_or_buffered(&aligned_path, true, 4096, 123).unwrap();
         assert!(!used_direct3);
+    }
+
+    #[test]
+    fn test_open_write_direct_or_buffered_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Aligned write + read roundtrip
+        let aligned_path = dir.path().join("direct_write.dat");
+        let mut wbuf = AlignedBuffer::new(4096, 4096).unwrap();
+        wbuf.fill(0x5A);
+        let (mut wf, used_direct_w) =
+            open_write_direct_or_buffered(&aligned_path, true, true, 4096, 0).unwrap();
+        assert_eq!(used_direct_w, is_direct_io_available());
+        wf.write_all(&wbuf).unwrap();
+        wf.sync_all().unwrap();
+        drop(wf);
+
+        flush_file_cache(&aligned_path, used_direct_w);
+
+        let (mut rf, used_direct_r) =
+            open_read_direct_or_buffered(&aligned_path, true, 4096, 0).unwrap();
+        assert_eq!(used_direct_r, is_direct_io_available());
+        let mut rbuf = AlignedBuffer::new(4096, 4096).unwrap();
+        rf.read_exact(&mut rbuf).unwrap();
+        assert_eq!(&*wbuf, &*rbuf);
+
+        // Unaligned write falls back to buffered I/O
+        let unaligned_path = dir.path().join("unaligned_write.dat");
+        let (mut wf2, used_direct_w2) =
+            open_write_direct_or_buffered(&unaligned_path, true, true, 1000, 0).unwrap();
+        assert!(!used_direct_w2);
+        wf2.write_all(&[0x11; 1000]).unwrap();
     }
 }

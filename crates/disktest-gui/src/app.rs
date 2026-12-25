@@ -1,15 +1,19 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use disktest_core::{
     check_path_for_session, default_user_log_dir, format_bytes, format_duration,
-    format_speed_mbps, get_disk_space, list_available_drives, scan_drives_for_sessions,
-    AppSettings, EngineControl, FileAnalysisResult, FileAnalyzer, FileManager, LogEntry, LogLevel,
-    PatternType, ScannedSession, SessionData, SessionManager, TestConfig, TestEngine, TestEvent,
-    TestState, TestSummary, ThemeMode, DEFAULT_CHUNK_SIZE, DEFAULT_GUI_PATTERNS, PATTERN_SEQUENCE,
+    format_speed_mbps, get_disk_space, get_volume_info, list_available_drives,
+    run_fake_capacity_probe, scan_drives_for_sessions, AppSettings, DeviceProfile,
+    DriveHealthSnapshot, EngineControl, FileAnalysisResult, FileAnalyzer, FileManager, LogEntry,
+    LogLevel, PatternType, ProbeConfig, ProbeProgress, ProbeResult, ScannedSession, SessionData,
+    SessionManager, TestConfig, TestEngine, TestEvent, TestState, TestSummary, ThemeMode,
+    VolumeInfo, DEFAULT_GUI_PATTERNS, PATTERN_SEQUENCE,
 };
 use egui::{Context, Key, Modifiers, ThemePreference};
 
@@ -50,7 +54,25 @@ pub enum ExpansionMsg {
 }
 
 #[derive(Debug, Clone)]
+pub enum ProbeMsg {
+    Progress(ProbeProgress),
+    Finished(Result<ProbeResult, String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeDialogState {
+    pub size_gb: f64,
+    pub running: bool,
+    pub phase: String,
+    pub percent: f32,
+    pub speed_text: String,
+    pub result: Option<ProbeResult>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum ActiveDialog {
+    Probe(ProbeDialogState),
     DriveSelection {
         drives: Vec<PathBuf>,
         selected: String,
@@ -117,9 +139,14 @@ pub struct DiskTestApp {
     pub max_available_gb: f64,
     pub whole_drive: bool,
     pub file_size_mb: u64,
+    pub chunk_size_mb: usize,
+    pub device_profile: DeviceProfile,
+    pub volume_info: VolumeInfo,
     pub log_in_userdir: bool,
     pub selected_patterns: HashSet<PatternType>,
     pub completed_patterns: Vec<String>,
+    pub health_start: Option<DriveHealthSnapshot>,
+    pub health_end: Option<DriveHealthSnapshot>,
 
     // Cached Status
     pub existing_files_count: usize,
@@ -142,6 +169,10 @@ pub struct DiskTestApp {
 
     // File-Expansion Worker
     pub expansion_rx: Option<Receiver<ExpansionMsg>>,
+
+    // Fake-Kapazitäts-Probe Worker
+    pub probe_rx: Option<Receiver<ProbeMsg>>,
+    pub probe_cancel: Option<Arc<AtomicBool>>,
 
     // Fortschritts-Anzeigen
     pub test_percent: f32,
@@ -190,9 +221,14 @@ impl DiskTestApp {
             max_available_gb: 100.0,
             whole_drive: false,
             file_size_mb: 1024,
+            chunk_size_mb: 32,
+            device_profile: DeviceProfile::Auto,
+            volume_info: VolumeInfo::unknown(),
             log_in_userdir: false,
             selected_patterns,
             completed_patterns: Vec::new(),
+            health_start: None,
+            health_end: None,
             existing_files_count: 0,
             existing_files_size: 0,
             free_space_label: "Freier Speicher: --".to_string(),
@@ -207,6 +243,8 @@ impl DiskTestApp {
             scan_rx: None,
             scanning: false,
             expansion_rx: None,
+            probe_rx: None,
+            probe_cancel: None,
             test_percent: 0.0,
             phase_percent: 0.0,
             file_percent: 0.0,
@@ -235,14 +273,110 @@ impl DiskTestApp {
         }
     }
 
+    pub fn apply_profile(&mut self, profile: DeviceProfile) {
+        self.device_profile = profile;
+        if self.test_state != TestState::Idle || self.resume_mode {
+            return;
+        }
+        let preset = profile.preset(&self.volume_info);
+        self.selected_patterns = preset.patterns.into_iter().collect();
+        self.chunk_size_mb = (preset.chunk_size_bytes / (1024 * 1024)).max(1);
+        if let Some(cap) = preset.max_file_size_mb {
+            if self.file_size_mb > cap {
+                self.file_size_mb = cap;
+            }
+        }
+        self.add_log(
+            LogLevel::Info,
+            format!("Profil angewendet: {} ({})", preset.profile.display_name(), preset.description),
+        );
+    }
+
+    pub fn open_probe_dialog(&mut self) {
+        let default_size = self.max_available_gb.clamp(0.1, 1.0);
+        self.dialog = Some(ActiveDialog::Probe(ProbeDialogState {
+            size_gb: default_size,
+            running: false,
+            phase: String::new(),
+            percent: 0.0,
+            speed_text: "--".to_string(),
+            result: None,
+            error: None,
+        }));
+    }
+
+    pub fn start_probe(&mut self, size_gb: f64, ctx: &Context) {
+        let target = PathBuf::from(&self.target_path);
+        if self.target_path.is_empty() || !target.exists() || !target.is_dir() {
+            if let Some(ActiveDialog::Probe(ref mut st)) = self.dialog {
+                st.error = Some("Bitte wählen Sie zuerst einen gültigen Zielpfad.".to_string());
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.probe_rx = Some(rx);
+        self.probe_cancel = Some(cancel.clone());
+
+        if let Some(ActiveDialog::Probe(ref mut st)) = self.dialog {
+            st.running = true;
+            st.phase = "Vorbereitung".to_string();
+            st.percent = 0.0;
+            st.result = None;
+            st.error = None;
+        }
+
+        let cfg = ProbeConfig {
+            target_path: target,
+            probe_size_bytes: Some((size_gb * 1024.0 * 1024.0 * 1024.0) as u64),
+            block_size_bytes: 1024 * 1024,
+            cleanup: true,
+            use_direct_io: true,
+        };
+        let ctx_thread = ctx.clone();
+        thread::spawn(move || {
+            let res = run_fake_capacity_probe(&cfg, &cancel, |p| {
+                let _ = tx.send(ProbeMsg::Progress(p));
+                ctx_thread.request_repaint();
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(ProbeMsg::Finished(res));
+            ctx_thread.request_repaint();
+        });
+    }
+
+    pub fn cancel_probe(&mut self) {
+        if let Some(ref cancel) = self.probe_cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
     pub fn refresh_path_stats(&mut self) {
-        let p = Path::new(&self.target_path);
+        let target_buf = PathBuf::from(&self.target_path);
+        let p = target_buf.as_path();
         if self.target_path.is_empty() || !p.exists() || !p.is_dir() {
             self.free_space_label = "Freier Speicher: --".to_string();
             self.max_available_gb = 1.0;
             self.existing_files_count = 0;
             self.existing_files_size = 0;
+            self.volume_info = VolumeInfo::unknown();
             return;
+        }
+
+        self.volume_info = get_volume_info(p);
+        if self.volume_info.is_fat32() && self.file_size_mb > 2048 {
+            self.file_size_mb = 2048;
+            self.add_log(
+                LogLevel::Warning,
+                "FAT32 erkannt: Dateigröße automatisch auf 2048 MB begrenzt (4-GB-Limit).",
+            );
+        }
+        if self.device_profile == DeviceProfile::Auto
+            && self.test_state == TestState::Idle
+            && !self.resume_mode
+        {
+            let preset = self.device_profile.preset(&self.volume_info);
+            self.chunk_size_mb = (preset.chunk_size_bytes / (1024 * 1024)).max(1);
         }
 
         let file_size_bytes = self.file_size_mb.max(128) * 1024 * 1024;
@@ -278,7 +412,9 @@ impl DiskTestApp {
         let timeout_ms = self.settings.session_scan_timeout_ms;
         let fallback_path = self.target_path.clone();
         let file_size_bytes = self.file_size_mb * 1024 * 1024;
-        let chunk_size = DEFAULT_CHUNK_SIZE.min(file_size_bytes as usize).max(1);
+        let chunk_size = (self.chunk_size_mb * 1024 * 1024)
+            .min(file_size_bytes as usize)
+            .max(4096);
 
         self.scan_rx = Some(rx);
         self.scanning = true;
@@ -406,7 +542,9 @@ impl DiskTestApp {
         let _ = self.settings.save();
 
         let mut cfg = TestConfig::new(&target, file_size_bytes, total_size_bytes);
-        cfg.chunk_size = DEFAULT_CHUNK_SIZE.min(file_size_bytes as usize).max(1);
+        cfg.chunk_size = (self.chunk_size_mb * 1024 * 1024)
+            .min(file_size_bytes as usize)
+            .max(4096);
         cfg.selected_patterns = self.ordered_selected_patterns();
         if self.log_in_userdir {
             cfg.log_dir = Some(default_user_log_dir());
@@ -414,6 +552,8 @@ impl DiskTestApp {
 
         self.errors.clear();
         self.completed_patterns.clear();
+        self.health_start = None;
+        self.health_end = None;
         self.reset_progress_display();
         self.resume_mode = false;
         self.session_label = format!("Session: {}", target.join("disktest_session.json").display());
@@ -454,7 +594,11 @@ impl DiskTestApp {
                 );
             }
         }
-        let chunk_size = DEFAULT_CHUNK_SIZE.min(file_size_bytes as usize).max(1);
+        let chunk_size = session
+            .chunk_size
+            .unwrap_or(self.chunk_size_mb * 1024 * 1024)
+            .min(file_size_bytes as usize)
+            .max(4096);
         if let Ok(analyzer) = FileAnalyzer::new(&target, file_size_bytes, chunk_size) {
             let results = analyzer.analyze_existing_files();
             if let Ok((filled, _)) =
@@ -606,6 +750,9 @@ impl DiskTestApp {
     pub fn load_session_into_paused_ui(&mut self, session: SessionData) {
         self.target_path = session.target_path.clone();
         self.file_size_mb = ((session.file_size_gb * 1024.0).round() as u64).max(128);
+        if let Some(cs) = session.chunk_size {
+            self.chunk_size_mb = (cs / (1024 * 1024)).max(1);
+        }
         self.test_size_gb = session.total_size_gb.max(0.1);
         self.whole_drive = false;
         self.selected_patterns = session.parsed_selected_patterns().into_iter().collect();
@@ -664,7 +811,9 @@ impl DiskTestApp {
         file_size_bytes: u64,
         start_after_recovery: bool,
     ) {
-        let chunk_size = DEFAULT_CHUNK_SIZE.min(file_size_bytes as usize).max(1);
+        let chunk_size = (self.chunk_size_mb * 1024 * 1024)
+            .min(file_size_bytes as usize)
+            .max(4096);
         let Ok(analyzer) = FileAnalyzer::new(target_path, file_size_bytes, chunk_size) else {
             return;
         };
@@ -701,7 +850,9 @@ impl DiskTestApp {
         file_size_bytes: u64,
         overwrite_corrupted: bool,
     ) {
-        let chunk_size = DEFAULT_CHUNK_SIZE.min(file_size_bytes as usize).max(1);
+        let chunk_size = (self.chunk_size_mb * 1024 * 1024)
+            .min(file_size_bytes as usize)
+            .max(4096);
         let Ok(analyzer) = FileAnalyzer::new(&target_path, file_size_bytes, chunk_size) else {
             return;
         };
@@ -749,6 +900,7 @@ impl DiskTestApp {
         let overwrite = info.overwrite_corrupted;
         let files = info.smaller_files;
         let ctx_thread = ctx.clone();
+        let exp_chunk_size = self.chunk_size_mb * 1024 * 1024;
 
         self.dialog = Some(ActiveDialog::FileExpansion {
             filename: "Vorbereitung...".to_string(),
@@ -764,7 +916,7 @@ impl DiskTestApp {
         });
 
         thread::spawn(move || {
-            let chunk_size = DEFAULT_CHUNK_SIZE.min(file_size_bytes as usize).max(1);
+            let chunk_size = exp_chunk_size.min(file_size_bytes as usize).max(4096);
             let Ok(analyzer) = FileAnalyzer::new(&target_path, file_size_bytes, chunk_size) else {
                 let _ = tx.send(ExpansionMsg::Finished {
                     success_count: 0,
@@ -1019,6 +1171,46 @@ impl DiskTestApp {
         if self.expansion_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+
+        // 4. Fake-Kapazitäts-Probe Events
+        let mut probe_events = Vec::new();
+        if let Some(rx) = &self.probe_rx {
+            while let Ok(msg) = rx.try_recv() {
+                probe_events.push(msg);
+            }
+        }
+        for msg in probe_events {
+            match msg {
+                ProbeMsg::Progress(p) => {
+                    if let Some(ActiveDialog::Probe(ref mut st)) = self.dialog {
+                        st.phase = p.phase;
+                        st.percent = if p.total_blocks > 0 {
+                            (p.blocks_done as f32 / p.total_blocks as f32) * 100.0
+                        } else {
+                            0.0
+                        };
+                        st.speed_text = format_speed_mbps(p.speed_mbps);
+                    }
+                }
+                ProbeMsg::Finished(res) => {
+                    self.probe_rx = None;
+                    self.probe_cancel = None;
+                    if let Some(ActiveDialog::Probe(ref mut st)) = self.dialog {
+                        st.running = false;
+                        match res {
+                            Ok(r) => {
+                                st.percent = 100.0;
+                                st.result = Some(r);
+                            }
+                            Err(e) => st.error = Some(e),
+                        }
+                    }
+                }
+            }
+        }
+        if self.probe_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     fn teardown_engine_channel(&mut self) {
@@ -1138,13 +1330,20 @@ impl DiskTestApp {
             TestEvent::SessionUpdated { session_path } => {
                 self.session_label = format!("Session: {}", session_path.display());
             }
+            TestEvent::HealthSnapshot { stage, snapshot } => {
+                if stage == "start" {
+                    self.health_start = Some(snapshot);
+                } else {
+                    self.health_end = Some(snapshot);
+                }
+            }
             TestEvent::Completed { summary } => {
                 self.teardown_engine_channel();
                 self.test_state = TestState::Idle;
                 self.session_label.clear();
                 self.status_message = "Bereit".to_string();
                 self.resume_mode = false;
-                self.dialog = Some(ActiveDialog::Completion { summary });
+                self.dialog = Some(ActiveDialog::Completion { summary: *summary });
             }
             TestEvent::Stopped {
                 session_path,
