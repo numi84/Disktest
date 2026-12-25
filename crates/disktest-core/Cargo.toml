@@ -1,0 +1,24 @@
+[package]
+name = "disktest-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Core-Bibliothek für DiskTest (Muster, I/O, Session, Analyse, Engine)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+directories.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

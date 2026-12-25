@@ -1,0 +1,17 @@
+[package]
+name = "disktest-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Grafische Desktop-Oberfläche (egui/eframe) für DiskTest"
+
+[[bin]]
+name = "disktest-gui"
+path = "src/main.rs"
+
+[dependencies]
+disktest-core.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+chrono.workspace = true

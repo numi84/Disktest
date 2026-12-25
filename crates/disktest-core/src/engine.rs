@@ -1,0 +1,1607 @@
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+
+use crate::disk_info::{format_duration, get_disk_space};
+use crate::error::{DiskTestError, Result};
+use crate::file_manager::FileManager;
+use crate::logger::{DiskTestLogger, LogEntry, LogLevel};
+use crate::patterns::{detect_pattern_from_sample, PatternGenerator, PatternType, PATTERN_SEQUENCE};
+use crate::platform::{
+    flush_file_cache, get_sector_size, is_critical_drive_error, is_disk_full_error,
+    open_read_direct_or_buffered, AlignedBuffer,
+};
+use crate::session::{SessionData, SessionManager};
+
+/// Standard-Chunk-Größe: 32 MiB.
+pub const DEFAULT_CHUNK_SIZE: usize = 32 * 1024 * 1024;
+/// Warn-Schwelle für langsame Chunks (Sekunden).
+pub const IO_TIMEOUT_WARNING_SECS: f64 = 30.0;
+/// Fenstergröße für den gleitenden Geschwindigkeits-Durchschnitt.
+pub const SPEED_WINDOW: usize = 10;
+
+/// Zustand der Test-Engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TestState {
+    Idle,
+    Running,
+    Paused,
+    Stopping,
+    Completed,
+    Error,
+}
+
+/// Konfiguration für einen Test-Durchlauf.
+#[derive(Debug, Clone)]
+pub struct TestConfig {
+    pub target_path: PathBuf,
+    pub file_size_bytes: u64,
+    pub total_size_bytes: u64,
+    pub chunk_size: usize,
+    pub selected_patterns: Vec<PatternType>,
+    pub resume_session: Option<SessionData>,
+    pub log_dir: Option<PathBuf>,
+    pub use_direct_io: bool,
+}
+
+impl TestConfig {
+    pub fn new(
+        target_path: impl Into<PathBuf>,
+        file_size_bytes: u64,
+        total_size_bytes: u64,
+    ) -> Self {
+        Self {
+            target_path: target_path.into(),
+            file_size_bytes,
+            total_size_bytes,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            selected_patterns: PATTERN_SEQUENCE.to_vec(),
+            resume_session: None,
+            log_dir: None,
+            use_direct_io: true,
+        }
+    }
+}
+
+/// Zusammenfassung nach Test-Abschluss.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestSummary {
+    pub elapsed_seconds: f64,
+    pub error_count: usize,
+    pub bytes_processed: u64,
+    pub avg_speed_mbps: f64,
+    pub log_path: PathBuf,
+}
+
+/// Details zu einem Fehlerereignis während des Tests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorEvent {
+    pub file: Option<String>,
+    pub pattern: String,
+    pub phase: String,
+    pub chunk: Option<usize>,
+    pub offset: Option<usize>,
+    pub expected: Option<u8>,
+    pub actual: Option<u8>,
+    pub message: String,
+    pub critical: bool,
+}
+
+/// Events, die von der `TestEngine` an CLI oder GUI gesendet werden.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum TestEvent {
+    StateChanged {
+        state: TestState,
+    },
+    StatusChanged {
+        message: String,
+    },
+    PatternChanged {
+        index: usize,
+        total: usize,
+        code: String,
+        display_name: String,
+    },
+    PhaseChanged {
+        phase: String,
+        display_name: String,
+    },
+    FileChanged {
+        index: usize,
+        total: usize,
+        filename: String,
+    },
+    Progress {
+        bytes_processed: u64,
+        total_bytes: u64,
+        test_percent: f64,
+        phase_percent: f64,
+        file_percent: f64,
+        speed_mbps: f64,
+        eta_seconds: f64,
+    },
+    Log {
+        entry: LogEntry,
+    },
+    ErrorOccurred {
+        error: ErrorEvent,
+    },
+    SessionUpdated {
+        session_path: PathBuf,
+    },
+    Completed {
+        summary: TestSummary,
+    },
+    Stopped {
+        session_path: PathBuf,
+        message: String,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Debug)]
+struct ControlState {
+    pause_requested: bool,
+    pause_after_file: bool,
+    stop_requested: bool,
+    state: TestState,
+    updated_selected_patterns: Option<Vec<PatternType>>,
+    updated_completed_patterns: Option<Vec<String>>,
+}
+
+/// Thread-sicheres Steuerungshandle für eine laufende `TestEngine`.
+#[derive(Debug, Clone)]
+pub struct EngineControl {
+    inner: Arc<(Mutex<ControlState>, Condvar)>,
+}
+
+impl EngineControl {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(ControlState {
+                    pause_requested: false,
+                    pause_after_file: false,
+                    stop_requested: false,
+                    state: TestState::Idle,
+                    updated_selected_patterns: None,
+                    updated_completed_patterns: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn state(&self) -> TestState {
+        self.inner.0.lock().unwrap().state
+    }
+
+    fn set_state(&self, state: TestState) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        st.state = state;
+        cvar.notify_all();
+    }
+
+    pub fn pause(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        if st.state == TestState::Running {
+            st.pause_requested = true;
+            cvar.notify_all();
+        }
+    }
+
+    pub fn pause_after_file(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        if st.state == TestState::Running {
+            st.pause_after_file = true;
+            cvar.notify_all();
+        }
+    }
+
+    pub fn resume(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        st.pause_requested = false;
+        st.pause_after_file = false;
+        cvar.notify_all();
+    }
+
+    pub fn stop(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        st.stop_requested = true;
+        st.pause_requested = false;
+        st.pause_after_file = false;
+        if st.state == TestState::Running || st.state == TestState::Paused {
+            st.state = TestState::Stopping;
+        }
+        cvar.notify_all();
+    }
+
+    /// Aktualisiert die ausgewählten (und optional abgeschlossenen) Muster während einer Pause.
+    pub fn update_patterns_while_paused(
+        &self,
+        selected: Vec<PatternType>,
+        completed: Vec<String>,
+    ) {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        st.updated_selected_patterns = Some(selected);
+        st.updated_completed_patterns = Some(completed);
+        cvar.notify_all();
+    }
+
+    fn is_stop_requested(&self) -> bool {
+        self.inner.0.lock().unwrap().stop_requested
+    }
+
+    fn is_pause_requested(&self) -> bool {
+        self.inner.0.lock().unwrap().pause_requested
+    }
+
+    fn is_pause_after_file(&self) -> bool {
+        self.inner.0.lock().unwrap().pause_after_file
+    }
+
+    fn take_pattern_update(&self) -> Option<(Vec<PatternType>, Vec<String>)> {
+        let mut st = self.inner.0.lock().unwrap();
+        if let Some(sel) = st.updated_selected_patterns.take() {
+            let comp = st.updated_completed_patterns.take().unwrap_or_default();
+            Some((sel, comp))
+        } else {
+            None
+        }
+    }
+
+    /// Blockiert solange pausiert und nicht gestoppt. Gibt `true` zurück, wenn Stop angefordert wurde.
+    fn wait_while_paused(&self) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        while (st.pause_requested || st.pause_after_file) && !st.stop_requested {
+            st = cvar.wait(st).unwrap();
+        }
+        st.stop_requested
+    }
+}
+
+/// Kern-Test-Engine für nicht-destruktive Festplattentests.
+pub struct TestEngine {
+    config: TestConfig,
+    control: EngineControl,
+    file_manager: FileManager,
+    session_manager: SessionManager,
+    logger: DiskTestLogger,
+    selected_patterns: Vec<PatternType>,
+    chunk_size: usize,
+    chunks_per_file: usize,
+    effective_file_size: u64,
+    speed_samples: VecDeque<(usize, f64)>,
+    total_bytes: u64,
+    bytes_processed: u64,
+    error_count: usize,
+    base_elapsed_secs: f64,
+    run_start: Instant,
+    initial_resume_pattern: Option<String>,
+    initial_resume_phase: Option<String>,
+    initial_resume_file: usize,
+}
+
+impl TestEngine {
+    /// Erstellt eine neue `TestEngine` samt zugehörigem `EngineControl`.
+    pub fn new(config: TestConfig) -> Result<(Self, EngineControl)> {
+        if config.chunk_size == 0 {
+            return Err(DiskTestError::InvalidConfig(
+                "Chunk-Größe muss größer als 0 sein.".to_string(),
+            ));
+        }
+
+        let file_size_bytes = config.file_size_bytes;
+        let chunks_per_file = (file_size_bytes / config.chunk_size as u64) as usize;
+        if chunks_per_file == 0 {
+            return Err(DiskTestError::InvalidConfig(format!(
+                "Dateigröße ({file_size_bytes} Bytes) muss mindestens eine Chunk-Größe ({} Bytes) sein.",
+                config.chunk_size
+            )));
+        }
+        let effective_file_size = chunks_per_file as u64 * config.chunk_size as u64;
+
+        let file_count_hint = if let Some(ref s) = config.resume_session {
+            s.file_count
+        } else {
+            ((config.total_size_bytes / file_size_bytes).max(1)) as usize
+        };
+
+        let file_manager = FileManager::new(&config.target_path, file_size_bytes, Some(file_count_hint))?;
+        let session_manager = SessionManager::new(&config.target_path);
+
+        let log_dir = config
+            .log_dir
+            .clone()
+            .unwrap_or_else(|| config.target_path.clone());
+        let logger = DiskTestLogger::new(&log_dir)?;
+
+        let selected_patterns = if config.selected_patterns.is_empty() {
+            PATTERN_SEQUENCE.to_vec()
+        } else {
+            config.selected_patterns.clone()
+        };
+
+        // Speicherplatz-Prüfung bei neuen Tests
+        if config.resume_session.is_none() {
+            let space = get_disk_space(&config.target_path)?;
+            let existing = file_manager.get_existing_files_size();
+            let available = space.free_bytes.saturating_add(existing);
+            let file_count = file_manager.calculate_file_count(config.total_size_bytes)?;
+            let required = file_count as u64 * effective_file_size;
+            if required > available {
+                return Err(DiskTestError::InsufficientSpace {
+                    requested: crate::disk_info::format_bytes(required),
+                    available: crate::disk_info::format_bytes(available),
+                });
+            }
+        }
+
+        let control = EngineControl::new();
+        let engine = Self {
+            config,
+            control: control.clone(),
+            file_manager,
+            session_manager,
+            logger,
+            selected_patterns,
+            chunk_size: 0, // wird gleich gesetzt
+            chunks_per_file,
+            effective_file_size,
+            speed_samples: VecDeque::with_capacity(SPEED_WINDOW),
+            total_bytes: 0,
+            bytes_processed: 0,
+            error_count: 0,
+            base_elapsed_secs: 0.0,
+            run_start: Instant::now(),
+            initial_resume_pattern: None,
+            initial_resume_phase: None,
+            initial_resume_file: 0,
+        };
+        let mut engine = engine;
+        engine.chunk_size = engine.config.chunk_size;
+        Ok((engine, control))
+    }
+
+    pub fn log_path(&self) -> &Path {
+        self.logger.log_path()
+    }
+
+    pub fn session_path(&self) -> &Path {
+        self.session_manager.session_path()
+    }
+
+    /// Führt den kompletten Testablauf synchron im aktuellen Thread aus.
+    pub fn run<F>(mut self, mut on_event: F) -> Result<TestSummary>
+    where
+        F: FnMut(TestEvent),
+    {
+        self.run_start = Instant::now();
+        self.control.set_state(TestState::Running);
+        on_event(TestEvent::StateChanged {
+            state: TestState::Running,
+        });
+
+        self.emit_log(&mut on_event, LogLevel::Info, "Test-Engine gestartet");
+        self.logger.section("DiskTest gestartet");
+
+        // Session erstellen oder wiederherstellen
+        let mut session = match self.init_session(&mut on_event) {
+            Ok(s) => s,
+            Err(e) => {
+                self.control.set_state(TestState::Error);
+                let msg = format!("Fehler beim Initialisieren der Session: {e}");
+                self.logger.error(&msg);
+                on_event(TestEvent::StateChanged {
+                    state: TestState::Error,
+                });
+                on_event(TestEvent::Failed { message: msg });
+                return Err(e);
+            }
+        };
+
+        // Zwei sektor-ausgerichtete Buffer einmalig allokieren und wiederverwenden
+        let sector_size = get_sector_size(&self.config.target_path) as usize;
+        let align = sector_size.max(4096);
+        let mut write_buf = AlignedBuffer::new(self.chunk_size, align)?;
+        let mut read_buf = AlignedBuffer::new(self.chunk_size, align)?;
+
+        on_event(TestEvent::SessionUpdated {
+            session_path: self.session_manager.session_path().to_path_buf(),
+        });
+
+        let mut aborted_by_stop = false;
+        let mut fatal_error: Option<DiskTestError> = None;
+
+        // Hauptschleife über ausgewählte Muster
+        let mut pattern_pos = 0usize;
+        while pattern_pos < self.selected_patterns.len() {
+            let pattern_type = self.selected_patterns[pattern_pos];
+
+            if session
+                .completed_patterns
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(pattern_type.as_code()))
+            {
+                self.emit_log(
+                    &mut on_event,
+                    LogLevel::Info,
+                    format!(
+                        "Überspringe Muster {} (bereits abgeschlossen)",
+                        pattern_type.display_name()
+                    ),
+                );
+                pattern_pos += 1;
+                continue;
+            }
+
+            session.current_pattern_name = pattern_type.as_code().to_string();
+            session.current_pattern_index = pattern_pos;
+            on_event(TestEvent::PatternChanged {
+                index: pattern_pos,
+                total: self.selected_patterns.len(),
+                code: pattern_type.as_code().to_string(),
+                display_name: pattern_type.display_name().to_string(),
+            });
+
+            self.logger.separator();
+            self.emit_log(
+                &mut on_event,
+                LogLevel::Info,
+                format!(
+                    "Starte Muster {}/{}: {}",
+                    pattern_pos + 1,
+                    self.selected_patterns.len(),
+                    pattern_type.display_name()
+                ),
+            );
+
+            let seed = if pattern_type == PatternType::Random {
+                Some(session.random_seed)
+            } else {
+                None
+            };
+            let mut gen = PatternGenerator::new(pattern_type, seed);
+
+            // Schreib-Phase (überspringen, falls Resume direkt in Verify-Phase für dieses Pattern startet)
+            let resume_in_verify = self
+                .initial_resume_pattern
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(pattern_type.as_code()))
+                && self.initial_resume_phase.as_deref() == Some("verify");
+
+            if !resume_in_verify {
+                match self.run_write_phase(
+                    &mut session,
+                    pattern_type,
+                    &mut gen,
+                    &mut write_buf,
+                    &mut on_event,
+                ) {
+                    PhaseOutcome::Continue => {}
+                    PhaseOutcome::Stopped => {
+                        aborted_by_stop = true;
+                        break;
+                    }
+                    PhaseOutcome::Fatal(err) => {
+                        fatal_error = Some(err);
+                        break;
+                    }
+                }
+            }
+
+            // Verifikations-Phase
+            gen.reset();
+            match self.run_verify_phase(
+                &mut session,
+                pattern_type,
+                &mut gen,
+                &mut write_buf,
+                &mut read_buf,
+                &mut on_event,
+            ) {
+                PhaseOutcome::Continue => {}
+                PhaseOutcome::Stopped => {
+                    aborted_by_stop = true;
+                    break;
+                }
+                PhaseOutcome::Fatal(err) => {
+                    fatal_error = Some(err);
+                    break;
+                }
+            }
+
+            // Pattern abgeschlossen
+            if !session
+                .completed_patterns
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(pattern_type.as_code()))
+            {
+                session
+                    .completed_patterns
+                    .push(pattern_type.as_code().to_string());
+            }
+            session.current_file_index = 0;
+            session.current_chunk_index = 0;
+            session.current_phase = "write".to_string();
+
+            // Muster-Änderungen übernehmen, falls während Pause angepasst
+            self.apply_pattern_update(&mut session, &mut on_event);
+            pattern_pos += 1;
+        }
+
+        if let Some(err) = fatal_error {
+            self.save_session(&mut session, &mut on_event);
+            self.control.set_state(TestState::Error);
+            on_event(TestEvent::StateChanged {
+                state: TestState::Error,
+            });
+            on_event(TestEvent::Failed {
+                message: err.to_string(),
+            });
+            return Err(err);
+        }
+
+        let elapsed = self.base_elapsed_secs + self.run_start.elapsed().as_secs_f64();
+        let avg_speed = self.calculate_speed_mbps();
+
+        if aborted_by_stop {
+            self.save_session(&mut session, &mut on_event);
+            self.control.set_state(TestState::Idle);
+            on_event(TestEvent::StateChanged {
+                state: TestState::Idle,
+            });
+            on_event(TestEvent::Stopped {
+                session_path: self.session_manager.session_path().to_path_buf(),
+                message: "Test gestoppt - Session gespeichert".to_string(),
+            });
+            return Ok(TestSummary {
+                elapsed_seconds: elapsed,
+                error_count: self.error_count,
+                bytes_processed: self.bytes_processed,
+                avg_speed_mbps: avg_speed,
+                log_path: self.logger.log_path().to_path_buf(),
+            });
+        }
+
+        // Erfolgreich abgeschlossen
+        self.control.set_state(TestState::Completed);
+        session.current_file_index = session.file_count;
+        session.current_chunk_index = 0;
+        self.bytes_processed = self.total_bytes;
+
+        on_event(TestEvent::Progress {
+            bytes_processed: self.total_bytes,
+            total_bytes: self.total_bytes,
+            test_percent: 100.0,
+            phase_percent: 100.0,
+            file_percent: 100.0,
+            speed_mbps: avg_speed,
+            eta_seconds: 0.0,
+        });
+
+        self.logger.section("Test abgeschlossen");
+        self.emit_log(
+            &mut on_event,
+            LogLevel::Success,
+            format!("Test abgeschlossen - Dauer: {}", format_duration(elapsed)),
+        );
+        self.emit_log(
+            &mut on_event,
+            LogLevel::Info,
+            format!("Fehler: {}", self.error_count),
+        );
+
+        let _ = self.session_manager.delete();
+        let summary = TestSummary {
+            elapsed_seconds: elapsed,
+            error_count: self.error_count,
+            bytes_processed: self.bytes_processed,
+            avg_speed_mbps: avg_speed,
+            log_path: self.logger.log_path().to_path_buf(),
+        };
+        on_event(TestEvent::StateChanged {
+            state: TestState::Completed,
+        });
+        on_event(TestEvent::Completed {
+            summary: summary.clone(),
+        });
+        self.control.set_state(TestState::Idle);
+        Ok(summary)
+    }
+
+    fn init_session<F>(&mut self, on_event: &mut F) -> Result<SessionData>
+    where
+        F: FnMut(TestEvent),
+    {
+        if let Some(mut session) = self.config.resume_session.take() {
+            session.normalize_legacy_fields();
+            self.initial_resume_pattern = Some(session.current_pattern_name.clone());
+            self.initial_resume_phase = Some(session.current_phase.clone());
+            self.initial_resume_file = session.current_file_index;
+            self.base_elapsed_secs = session.elapsed_seconds;
+            self.error_count = session.errors.len();
+
+            if !self.config.selected_patterns.is_empty() {
+                session.selected_patterns = self
+                    .config
+                    .selected_patterns
+                    .iter()
+                    .map(|p| p.as_code().to_string())
+                    .collect();
+                self.selected_patterns = self.config.selected_patterns.clone();
+            } else {
+                self.selected_patterns = session.parsed_selected_patterns();
+            }
+
+            let file_count = session.file_count;
+            self.total_bytes = self
+                .effective_file_size
+                .saturating_mul(file_count as u64)
+                .saturating_mul(2)
+                .saturating_mul(self.selected_patterns.len() as u64);
+            self.bytes_processed = self.calculate_processed_bytes(&session);
+
+            let pct = session.get_progress_percentage();
+            self.emit_log(
+                on_event,
+                LogLevel::Info,
+                format!("Session wiederhergestellt (Fortschritt: {pct:.1}%)"),
+            );
+            self.validate_first_file_on_resume(&session, on_event);
+            Ok(session)
+        } else {
+            let file_count = self
+                .file_manager
+                .calculate_file_count(self.config.total_size_bytes)?;
+            let seed: u64 = rand::thread_rng().gen();
+            let file_size_gb = self.effective_file_size as f64 / (1024.0 * 1024.0 * 1024.0);
+            let total_size_gb = self.config.total_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+
+            let session = SessionData::new(
+                self.config.target_path.to_string_lossy().to_string(),
+                file_size_gb,
+                total_size_gb,
+                file_count,
+                self.selected_patterns.clone(),
+                seed,
+            );
+
+            self.total_bytes = self
+                .effective_file_size
+                .saturating_mul(file_count as u64)
+                .saturating_mul(2)
+                .saturating_mul(self.selected_patterns.len() as u64);
+            self.bytes_processed = 0;
+            self.error_count = 0;
+
+            self.emit_log(
+                on_event,
+                LogLevel::Info,
+                format!("Zielpfad: {}", self.config.target_path.display()),
+            );
+            self.emit_log(
+                on_event,
+                LogLevel::Info,
+                format!(
+                    "Konfiguration: {file_count} Dateien à {} (Chunk: {})",
+                    crate::disk_info::format_bytes(self.effective_file_size),
+                    crate::disk_info::format_bytes(self.chunk_size as u64)
+                ),
+            );
+            self.emit_log(
+                on_event,
+                LogLevel::Info,
+                format!("Random-Seed: {seed}"),
+            );
+            Ok(session)
+        }
+    }
+
+    fn validate_first_file_on_resume<F>(&mut self, session: &SessionData, on_event: &mut F)
+    where
+        F: FnMut(TestEvent),
+    {
+        let Ok(first_file) = self.file_manager.get_file_path(0) else {
+            return;
+        };
+        if !first_file.exists() {
+            return;
+        }
+        let Ok(mut f) = File::open(&first_file) else {
+            return;
+        };
+        let mut sample = [0u8; 4096];
+        let Ok(n) = f.read(&mut sample) else {
+            return;
+        };
+        if n < 64 {
+            return;
+        }
+        let Some(expected_pattern) = PatternType::from_code(&session.current_pattern_name) else {
+            return;
+        };
+        let seed = if expected_pattern == PatternType::Random {
+            Some(session.random_seed)
+        } else {
+            None
+        };
+        let mut gen = PatternGenerator::new(expected_pattern, seed);
+        let expected = gen.generate_chunk(n);
+        if &sample[..n] == expected.as_slice() {
+            self.emit_log(
+                on_event,
+                LogLevel::Info,
+                "Pattern-Generator Validierung erfolgreich",
+            );
+        } else if let Some(detected) = detect_pattern_from_sample(&sample[..n]) {
+            self.emit_log(
+                on_event,
+                LogLevel::Warning,
+                format!(
+                    "Pattern-Mismatch: Session erwartet {}, Datei enthält {}",
+                    expected_pattern.display_name(),
+                    detected.display_name()
+                ),
+            );
+        }
+    }
+
+    fn run_write_phase<F>(
+        &mut self,
+        session: &mut SessionData,
+        pattern_type: PatternType,
+        gen: &mut PatternGenerator,
+        write_buf: &mut AlignedBuffer,
+        on_event: &mut F,
+    ) -> PhaseOutcome
+    where
+        F: FnMut(TestEvent),
+    {
+        session.current_phase = "write".to_string();
+        on_event(TestEvent::PhaseChanged {
+            phase: "write".to_string(),
+            display_name: "Schreiben".to_string(),
+        });
+        self.logger.info("Phase: Schreiben");
+
+        let is_resume_phase = self
+            .initial_resume_pattern
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(pattern_type.as_code()))
+            && self.initial_resume_phase.as_deref() == Some("write");
+
+        let file_count = session.file_count;
+        for file_idx in 0..file_count {
+            if session
+                .file_patterns
+                .get(&file_idx)
+                .is_some_and(|p| p.eq_ignore_ascii_case(pattern_type.as_code()))
+            {
+                self.emit_log(
+                    on_event,
+                    LogLevel::Info,
+                    format!(
+                        "Datei {} bereits vorhanden mit {} - überspringe",
+                        file_idx + 1,
+                        pattern_type.as_code()
+                    ),
+                );
+                gen.skip_bytes(self.effective_file_size);
+                continue;
+            }
+
+            if is_resume_phase && file_idx < self.initial_resume_file {
+                gen.skip_bytes(self.effective_file_size);
+                continue;
+            }
+
+            session.current_file_index = file_idx;
+            let filepath = match self.file_manager.get_file_path(file_idx) {
+                Ok(p) => p,
+                Err(e) => return PhaseOutcome::Fatal(e),
+            };
+            let filename = filepath
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+
+            on_event(TestEvent::FileChanged {
+                index: file_idx,
+                total: file_count,
+                filename: filename.clone(),
+            });
+            on_event(TestEvent::StatusChanged {
+                message: format!("Schreibe Datei {}/{file_count} ({filename})", file_idx + 1),
+            });
+
+            match self.write_file(session, pattern_type, &filepath, gen, write_buf, on_event) {
+                PhaseOutcome::Continue => {
+                    session
+                        .file_patterns
+                        .insert(file_idx, pattern_type.as_code().to_string());
+                }
+                other => return other,
+            }
+
+            if self.control.is_pause_after_file() {
+                session.current_file_index = file_idx + 1;
+                session.current_chunk_index = 0;
+                if self.handle_pause(session, "Pausiert nach Datei", on_event) {
+                    return PhaseOutcome::Stopped;
+                }
+            }
+        }
+
+        // Nach dem ersten Durchlauf Resume-Marker zurücksetzen
+        self.initial_resume_pattern = None;
+        self.initial_resume_phase = None;
+        self.initial_resume_file = 0;
+        session.current_file_index = 0;
+        session.current_chunk_index = 0;
+        PhaseOutcome::Continue
+    }
+
+    fn run_verify_phase<F>(
+        &mut self,
+        session: &mut SessionData,
+        pattern_type: PatternType,
+        gen: &mut PatternGenerator,
+        expected_buf: &mut AlignedBuffer,
+        read_buf: &mut AlignedBuffer,
+        on_event: &mut F,
+    ) -> PhaseOutcome
+    where
+        F: FnMut(TestEvent),
+    {
+        session.current_phase = "verify".to_string();
+        on_event(TestEvent::PhaseChanged {
+            phase: "verify".to_string(),
+            display_name: "Verifizieren".to_string(),
+        });
+        self.logger.info("Phase: Verifizieren");
+
+        let is_resume_phase = self
+            .initial_resume_pattern
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(pattern_type.as_code()))
+            && self.initial_resume_phase.as_deref() == Some("verify");
+
+        let file_count = session.file_count;
+        for file_idx in 0..file_count {
+            if is_resume_phase && file_idx < self.initial_resume_file {
+                gen.skip_bytes(self.effective_file_size);
+                continue;
+            }
+
+            session.current_file_index = file_idx;
+            let filepath = match self.file_manager.get_file_path(file_idx) {
+                Ok(p) => p,
+                Err(e) => return PhaseOutcome::Fatal(e),
+            };
+            let filename = filepath
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+
+            on_event(TestEvent::FileChanged {
+                index: file_idx,
+                total: file_count,
+                filename: filename.clone(),
+            });
+            on_event(TestEvent::StatusChanged {
+                message: format!("Verifiziere Datei {}/{file_count} ({filename})", file_idx + 1),
+            });
+
+            match self.verify_file(
+                session,
+                pattern_type,
+                &filepath,
+                gen,
+                expected_buf,
+                read_buf,
+                on_event,
+            ) {
+                PhaseOutcome::Continue => {}
+                other => return other,
+            }
+
+            if self.control.is_pause_after_file() {
+                session.current_file_index = file_idx + 1;
+                session.current_chunk_index = 0;
+                if self.handle_pause(session, "Pausiert nach Datei", on_event) {
+                    return PhaseOutcome::Stopped;
+                }
+            }
+        }
+
+        self.initial_resume_pattern = None;
+        self.initial_resume_phase = None;
+        self.initial_resume_file = 0;
+        session.current_file_index = 0;
+        session.current_chunk_index = 0;
+        PhaseOutcome::Continue
+    }
+
+    fn write_file<F>(
+        &mut self,
+        session: &mut SessionData,
+        pattern_type: PatternType,
+        filepath: &Path,
+        gen: &mut PatternGenerator,
+        write_buf: &mut AlignedBuffer,
+        on_event: &mut F,
+    ) -> PhaseOutcome
+    where
+        F: FnMut(TestEvent),
+    {
+        let filename = filepath
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let start_chunk = session.current_chunk_index.min(self.chunks_per_file);
+        let file_res = if start_chunk > 0 {
+            gen.skip_bytes(start_chunk as u64 * self.chunk_size as u64);
+            self.emit_log(
+                on_event,
+                LogLevel::Info,
+                format!(
+                    "{filename} - Fortsetzen ab Chunk {start_chunk}/{}",
+                    self.chunks_per_file
+                ),
+            );
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(filepath)
+                .and_then(|mut f| {
+                    f.seek(SeekFrom::Start(start_chunk as u64 * self.chunk_size as u64))?;
+                    Ok(f)
+                })
+        } else {
+            File::create(filepath)
+        };
+
+        let mut file = match file_res {
+            Ok(f) => f,
+            Err(e) => return self.handle_io_error(session, pattern_type, "write", &filename, e, on_event),
+        };
+
+        for chunk_idx in start_chunk..self.chunks_per_file {
+            let chunk_start = Instant::now();
+            gen.fill_chunk(write_buf);
+            if let Err(e) = file.write_all(write_buf) {
+                return self.handle_io_error(session, pattern_type, "write", &filename, e, on_event);
+            }
+            let chunk_elapsed = chunk_start.elapsed().as_secs_f64();
+
+            self.bytes_processed = self.bytes_processed.saturating_add(self.chunk_size as u64);
+            self.record_speed(self.chunk_size, chunk_elapsed);
+            session.current_chunk_index = chunk_idx + 1;
+
+            if chunk_elapsed > IO_TIMEOUT_WARNING_SECS {
+                self.emit_log(
+                    on_event,
+                    LogLevel::Warning,
+                    format!(
+                        "{filename} - Langsamer Schreibvorgang: Chunk {chunk_idx} dauerte {chunk_elapsed:.1}s"
+                    ),
+                );
+            }
+
+            self.emit_progress(session, chunk_idx + 1, on_event);
+
+            if self.control.is_stop_requested() {
+                return PhaseOutcome::Stopped;
+            }
+            if self.control.is_pause_requested()
+                && self.handle_pause(session, "Pausiert", on_event)
+            {
+                return PhaseOutcome::Stopped;
+            }
+        }
+
+        if let Err(e) = file.sync_all() {
+            return self.handle_io_error(session, pattern_type, "write", &filename, e, on_event);
+        }
+
+        self.emit_log(on_event, LogLevel::Success, format!("{filename} - Schreiben OK"));
+        session.current_chunk_index = 0;
+        PhaseOutcome::Continue
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_file<F>(
+        &mut self,
+        session: &mut SessionData,
+        pattern_type: PatternType,
+        filepath: &Path,
+        gen: &mut PatternGenerator,
+        expected_buf: &mut AlignedBuffer,
+        read_buf: &mut AlignedBuffer,
+        on_event: &mut F,
+    ) -> PhaseOutcome
+    where
+        F: FnMut(TestEvent),
+    {
+        let filename = filepath
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        let start_chunk = session.current_chunk_index.min(self.chunks_per_file);
+        if start_chunk > 0 {
+            gen.skip_bytes(start_chunk as u64 * self.chunk_size as u64);
+            self.emit_log(
+                on_event,
+                LogLevel::Info,
+                format!(
+                    "{filename} - Fortsetzen ab Chunk {start_chunk}/{}",
+                    self.chunks_per_file
+                ),
+            );
+        }
+
+        // Cache-Flush vor Verifikation um echte Disk-Daten zu lesen
+        flush_file_cache(filepath);
+
+        let (mut file, used_direct_io) =
+            match open_read_direct_or_buffered(filepath, self.config.use_direct_io) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return self.handle_io_error(
+                        session,
+                        pattern_type,
+                        "verify",
+                        &filename,
+                        e,
+                        on_event,
+                    )
+                }
+            };
+
+        if self.config.use_direct_io && !used_direct_io {
+            self.emit_log(
+                on_event,
+                LogLevel::Warning,
+                format!("{filename} - Direct I/O nicht verfügbar, nutze Standard-I/O"),
+            );
+        }
+
+        if start_chunk > 0 {
+            let offset = start_chunk as u64 * self.chunk_size as u64;
+            if let Err(e) = file.seek(SeekFrom::Start(offset)) {
+                return self.handle_io_error(
+                    session,
+                    pattern_type,
+                    "verify",
+                    &filename,
+                    e,
+                    on_event,
+                );
+            }
+        }
+
+        for chunk_idx in start_chunk..self.chunks_per_file {
+            let chunk_start = Instant::now();
+            gen.fill_chunk(expected_buf);
+
+            if let Err(e) = file.read_exact(read_buf) {
+                return self.handle_io_error(
+                    session,
+                    pattern_type,
+                    "verify",
+                    &filename,
+                    e,
+                    on_event,
+                );
+            }
+            let chunk_elapsed = chunk_start.elapsed().as_secs_f64();
+
+            if **expected_buf != **read_buf {
+                let first_diff = expected_buf
+                    .iter()
+                    .zip(read_buf.iter())
+                    .position(|(e, a)| e != a);
+                let (exp_b, act_b, msg) = if let Some(pos) = first_diff {
+                    let abs_offset = chunk_idx as u64 * self.chunk_size as u64 + pos as u64;
+                    let e = expected_buf[pos];
+                    let a = read_buf[pos];
+                    (
+                        Some(e),
+                        Some(a),
+                        format!(
+                            "Chunk {chunk_idx}, Offset {pos} (Datei-Offset: 0x{abs_offset:X}) - Erwartet: 0x{e:02X}, Gelesen: 0x{a:02X}"
+                        ),
+                    )
+                } else {
+                    (
+                        None,
+                        None,
+                        format!("Chunk {chunk_idx} - Daten stimmen nicht überein"),
+                    )
+                };
+
+                self.error_count += 1;
+                session.add_error(&filename, pattern_type.as_code(), "verify", &msg);
+                self.logger
+                    .error(format!("{filename} - Verifikation fehlgeschlagen: {msg}"));
+                on_event(TestEvent::ErrorOccurred {
+                    error: ErrorEvent {
+                        file: Some(filename.clone()),
+                        pattern: pattern_type.as_code().to_string(),
+                        phase: "verify".to_string(),
+                        chunk: Some(chunk_idx),
+                        offset: first_diff,
+                        expected: exp_b,
+                        actual: act_b,
+                        message: msg,
+                        critical: false,
+                    },
+                });
+            }
+
+            self.bytes_processed = self.bytes_processed.saturating_add(self.chunk_size as u64);
+            self.record_speed(self.chunk_size, chunk_elapsed);
+            session.current_chunk_index = chunk_idx + 1;
+
+            if chunk_elapsed > IO_TIMEOUT_WARNING_SECS {
+                self.emit_log(
+                    on_event,
+                    LogLevel::Warning,
+                    format!(
+                        "{filename} - Langsamer Lesevorgang: Chunk {chunk_idx} dauerte {chunk_elapsed:.1}s"
+                    ),
+                );
+            }
+
+            self.emit_progress(session, chunk_idx + 1, on_event);
+
+            if self.control.is_stop_requested() {
+                return PhaseOutcome::Stopped;
+            }
+            if self.control.is_pause_requested()
+                && self.handle_pause(session, "Pausiert", on_event)
+            {
+                return PhaseOutcome::Stopped;
+            }
+        }
+
+        self.emit_log(
+            on_event,
+            LogLevel::Success,
+            format!("{filename} - Verifizierung OK"),
+        );
+        session.current_chunk_index = 0;
+        PhaseOutcome::Continue
+    }
+
+    fn handle_io_error<F>(
+        &mut self,
+        session: &mut SessionData,
+        pattern_type: PatternType,
+        phase: &str,
+        filename: &str,
+        err: io::Error,
+        on_event: &mut F,
+    ) -> PhaseOutcome
+    where
+        F: FnMut(TestEvent),
+    {
+        self.error_count += 1;
+
+        if is_disk_full_error(&err) {
+            let msg = "Laufwerk voll - kein Speicherplatz mehr verfügbar".to_string();
+            session.add_error(filename, pattern_type.as_code(), phase, &msg);
+            self.logger.error(format!("LAUFWERK VOLL ({filename}): {err}"));
+            on_event(TestEvent::ErrorOccurred {
+                error: ErrorEvent {
+                    file: Some(filename.to_string()),
+                    pattern: pattern_type.as_code().to_string(),
+                    phase: phase.to_string(),
+                    chunk: None,
+                    offset: None,
+                    expected: None,
+                    actual: None,
+                    message: msg.clone(),
+                    critical: true,
+                },
+            });
+            return PhaseOutcome::Fatal(DiskTestError::DiskFull(msg));
+        }
+
+        if is_critical_drive_error(&err) {
+            let msg = format!("Kritischer Laufwerksfehler: {err}");
+            session.add_error(filename, pattern_type.as_code(), phase, &msg);
+            self.logger.error(format!("KRITISCHER LAUFWERKSFEHLER ({filename}): {err}"));
+            on_event(TestEvent::ErrorOccurred {
+                error: ErrorEvent {
+                    file: Some(filename.to_string()),
+                    pattern: pattern_type.as_code().to_string(),
+                    phase: phase.to_string(),
+                    chunk: None,
+                    offset: None,
+                    expected: None,
+                    actual: None,
+                    message: msg.clone(),
+                    critical: true,
+                },
+            });
+            return PhaseOutcome::Fatal(DiskTestError::DriveError(msg));
+        }
+
+        let phase_label = if phase == "write" {
+            "Schreibfehler"
+        } else {
+            "Lesefehler"
+        };
+        let msg = format!("{phase_label}: {err}");
+        session.add_error(filename, pattern_type.as_code(), phase, &msg);
+        self.logger.error(format!("{filename} - {msg}"));
+        on_event(TestEvent::ErrorOccurred {
+            error: ErrorEvent {
+                file: Some(filename.to_string()),
+                pattern: pattern_type.as_code().to_string(),
+                phase: phase.to_string(),
+                chunk: None,
+                offset: None,
+                expected: None,
+                actual: None,
+                message: msg,
+                critical: false,
+            },
+        });
+        PhaseOutcome::Continue
+    }
+
+    fn handle_pause<F>(
+        &mut self,
+        session: &mut SessionData,
+        status: &str,
+        on_event: &mut F,
+    ) -> bool
+    where
+        F: FnMut(TestEvent),
+    {
+        self.control.set_state(TestState::Paused);
+        self.save_session(session, on_event);
+        on_event(TestEvent::StateChanged {
+            state: TestState::Paused,
+        });
+        on_event(TestEvent::StatusChanged {
+            message: status.to_string(),
+        });
+        self.emit_log(on_event, LogLevel::Info, status);
+
+        let stopped = self.control.wait_while_paused();
+        if stopped {
+            return true;
+        }
+
+        self.apply_pattern_update(session, on_event);
+        self.control.set_state(TestState::Running);
+        on_event(TestEvent::StateChanged {
+            state: TestState::Running,
+        });
+        on_event(TestEvent::StatusChanged {
+            message: "Fortgesetzt".to_string(),
+        });
+        self.emit_log(on_event, LogLevel::Info, "Test fortgesetzt");
+        false
+    }
+
+    fn apply_pattern_update<F>(&mut self, session: &mut SessionData, on_event: &mut F)
+    where
+        F: FnMut(TestEvent),
+    {
+        if let Some((new_selected, new_completed)) = self.control.take_pattern_update() {
+            if !new_selected.is_empty() {
+                self.selected_patterns = new_selected.clone();
+                session.selected_patterns = new_selected
+                    .iter()
+                    .map(|p| p.as_code().to_string())
+                    .collect();
+                session.completed_patterns = new_completed;
+                self.total_bytes = self
+                    .effective_file_size
+                    .saturating_mul(session.file_count as u64)
+                    .saturating_mul(2)
+                    .saturating_mul(self.selected_patterns.len() as u64);
+                self.save_session(session, on_event);
+            }
+        }
+    }
+
+    fn save_session<F>(&mut self, session: &mut SessionData, on_event: &mut F)
+    where
+        F: FnMut(TestEvent),
+    {
+        session.elapsed_seconds = self.base_elapsed_secs + self.run_start.elapsed().as_secs_f64();
+        if let Err(e) = self.session_manager.save(session) {
+            self.emit_log(
+                on_event,
+                LogLevel::Error,
+                format!("Fehler beim Speichern der Session: {e}"),
+            );
+        } else {
+            on_event(TestEvent::SessionUpdated {
+                session_path: self.session_manager.session_path().to_path_buf(),
+            });
+        }
+    }
+
+    fn record_speed(&mut self, bytes: usize, elapsed_secs: f64) {
+        if elapsed_secs > 0.0 {
+            if self.speed_samples.len() >= SPEED_WINDOW {
+                self.speed_samples.pop_front();
+            }
+            self.speed_samples.push_back((bytes, elapsed_secs));
+        }
+    }
+
+    fn calculate_speed_mbps(&self) -> f64 {
+        let total_bytes: u64 = self.speed_samples.iter().map(|(b, _)| *b as u64).sum();
+        let total_time: f64 = self.speed_samples.iter().map(|(_, t)| *t).sum();
+        if total_time <= 0.0 {
+            return 0.0;
+        }
+        (total_bytes as f64 / (1024.0 * 1024.0)) / total_time
+    }
+
+    fn calculate_processed_bytes(&self, session: &SessionData) -> u64 {
+        let bytes_per_phase = self.effective_file_size.saturating_mul(session.file_count as u64);
+        let completed_bytes = (session.completed_patterns.len() as u64)
+            .saturating_mul(bytes_per_phase)
+            .saturating_mul(2);
+        let current_phase_base = if session.current_phase == "verify" {
+            bytes_per_phase
+        } else {
+            0
+        };
+        let files_bytes = (session.current_file_index as u64).saturating_mul(self.effective_file_size);
+        let chunk_bytes = (session.current_chunk_index as u64).saturating_mul(self.chunk_size as u64);
+        completed_bytes
+            .saturating_add(current_phase_base)
+            .saturating_add(files_bytes)
+            .saturating_add(chunk_bytes)
+    }
+
+    fn emit_progress<F>(&self, session: &SessionData, chunks_done_in_file: usize, on_event: &mut F)
+    where
+        F: FnMut(TestEvent),
+    {
+        let speed_mbps = self.calculate_speed_mbps();
+        let test_percent = if self.total_bytes > 0 {
+            ((self.bytes_processed as f64 / self.total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let bytes_per_phase = self.effective_file_size.saturating_mul(session.file_count as u64);
+        let phase_bytes = (session.current_file_index as u64)
+            .saturating_mul(self.effective_file_size)
+            .saturating_add((chunks_done_in_file as u64).saturating_mul(self.chunk_size as u64));
+        let phase_percent = if bytes_per_phase > 0 {
+            ((phase_bytes as f64 / bytes_per_phase as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let file_percent = if self.chunks_per_file > 0 {
+            ((chunks_done_in_file as f64 / self.chunks_per_file as f64) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+
+        let remaining_bytes = self.total_bytes.saturating_sub(self.bytes_processed);
+        let eta_seconds = if speed_mbps > 0.0 {
+            (remaining_bytes as f64 / (1024.0 * 1024.0)) / speed_mbps
+        } else {
+            0.0
+        };
+
+        on_event(TestEvent::Progress {
+            bytes_processed: self.bytes_processed,
+            total_bytes: self.total_bytes,
+            test_percent,
+            phase_percent,
+            file_percent,
+            speed_mbps,
+            eta_seconds,
+        });
+    }
+
+    fn emit_log<F>(&mut self, on_event: &mut F, level: LogLevel, msg: impl Into<String>)
+    where
+        F: FnMut(TestEvent),
+    {
+        let entry = self.logger.log(level, msg);
+        on_event(TestEvent::Log { entry });
+    }
+}
+
+enum PhaseOutcome {
+    Continue,
+    Stopped,
+    Fatal(DiskTestError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn test_full_write_verify_cycle_all_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk_size = 64 * 1024;
+        let file_size = chunk_size as u64 * 2; // 128 KB
+        let total_size = file_size * 2; // 2 Dateien
+
+        let mut cfg = TestConfig::new(dir.path(), file_size, total_size);
+        cfg.chunk_size = chunk_size;
+        cfg.use_direct_io = false; // Vermeidet Alignment-Abhängigkeit bei kleinen Testdateien
+        cfg.selected_patterns = PATTERN_SEQUENCE.to_vec();
+
+        let (engine, _ctrl) = TestEngine::new(cfg).unwrap();
+        let mut events = Vec::new();
+        let summary = engine.run(|e| events.push(e)).unwrap();
+
+        assert_eq!(summary.error_count, 0);
+        assert!(summary.log_path.exists());
+        assert!(!SessionManager::new(dir.path()).exists());
+        assert!(dir.path().join("disktest_001.dat").exists());
+        assert!(dir.path().join("disktest_002.dat").exists());
+        assert!(events.iter().any(|e| matches!(e, TestEvent::Completed { .. })));
+    }
+
+    #[test]
+    fn test_detects_single_byte_corruption_with_exact_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk_size = 64 * 1024;
+        let file_size = chunk_size as u64 * 2;
+
+        // Schreibe zuerst korrektes Pattern und manipuliere 1 Byte vor Verifikation über Resume
+        let target_file = dir.path().join("disktest_001.dat");
+        let mut data = vec![0xAAu8; file_size as usize];
+        let bad_offset = chunk_size + 123;
+        data[bad_offset] = 0x55;
+        fs::write(&target_file, &data).unwrap();
+
+        let mut session = SessionData::new(
+            dir.path().to_string_lossy(),
+            file_size as f64 / (1024.0 * 1024.0 * 1024.0),
+            file_size as f64 / (1024.0 * 1024.0 * 1024.0),
+            1,
+            vec![PatternType::AltAa],
+            0,
+        );
+        session.current_phase = "verify".to_string();
+        session.current_pattern_name = "AA".to_string();
+
+        let mut cfg = TestConfig::new(dir.path(), file_size, file_size);
+        cfg.chunk_size = chunk_size;
+        cfg.use_direct_io = false;
+        cfg.selected_patterns = vec![PatternType::AltAa];
+        cfg.resume_session = Some(session);
+
+        let (engine, _ctrl) = TestEngine::new(cfg).unwrap();
+        let mut error_events = Vec::new();
+        let summary = engine
+            .run(|e| {
+                if let TestEvent::ErrorOccurred { error } = e {
+                    error_events.push(error);
+                }
+            })
+            .unwrap();
+
+        assert_eq!(summary.error_count, 1);
+        assert_eq!(error_events.len(), 1);
+        assert_eq!(error_events[0].chunk, Some(1));
+        assert_eq!(error_events[0].offset, Some(123));
+        assert_eq!(error_events[0].expected, Some(0xAA));
+        assert_eq!(error_events[0].actual, Some(0x55));
+    }
+
+    #[test]
+    fn test_stop_saves_session_and_resume_finishes_cleanly_with_random() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk_size = 64 * 1024;
+        let file_size = chunk_size as u64 * 4;
+        let total_size = file_size * 2;
+
+        let mut cfg = TestConfig::new(dir.path(), file_size, total_size);
+        cfg.chunk_size = chunk_size;
+        cfg.use_direct_io = false;
+        cfg.selected_patterns = vec![PatternType::Zero, PatternType::Random];
+
+        let (engine, ctrl) = TestEngine::new(cfg).unwrap();
+        let ctrl_clone = ctrl.clone();
+        let handle = thread::spawn(move || {
+            let mut count = 0;
+            engine.run(|e| {
+                if matches!(e, TestEvent::Progress { .. }) {
+                    count += 1;
+                    if count == 2 {
+                        ctrl_clone.stop();
+                    }
+                }
+            })
+        });
+
+        let first_res = handle.join().unwrap().unwrap();
+        assert_eq!(first_res.error_count, 0);
+
+        let sm = SessionManager::new(dir.path());
+        assert!(sm.exists());
+        let saved = sm.load().unwrap();
+
+        // Fortsetzen bis zum Ende
+        let mut cfg2 = TestConfig::new(dir.path(), file_size, total_size);
+        cfg2.chunk_size = chunk_size;
+        cfg2.use_direct_io = false;
+        cfg2.selected_patterns = saved.parsed_selected_patterns();
+        cfg2.resume_session = Some(saved);
+
+        let (engine2, _ctrl2) = TestEngine::new(cfg2).unwrap();
+        let final_summary = engine2.run(|_| {}).unwrap();
+        assert_eq!(final_summary.error_count, 0);
+        assert!(!sm.exists());
+    }
+
+    #[test]
+    fn test_pause_and_resume_mid_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk_size = 64 * 1024;
+        let file_size = chunk_size as u64 * 3;
+        let total_size = file_size * 2;
+
+        let mut cfg = TestConfig::new(dir.path(), file_size, total_size);
+        cfg.chunk_size = chunk_size;
+        cfg.use_direct_io = false;
+        cfg.selected_patterns = vec![PatternType::One, PatternType::Random];
+
+        let (engine, ctrl) = TestEngine::new(cfg).unwrap();
+        let ctrl_thread = ctrl.clone();
+        let handle = thread::spawn(move || {
+            let mut paused_once = false;
+            engine.run(|e| {
+                if !paused_once && matches!(e, TestEvent::Progress { .. }) {
+                    paused_once = true;
+                    ctrl_thread.pause();
+                }
+            })
+        });
+
+        // Warte kurz bis Engine im Paused-State ist, dann fortsetzen
+        for _ in 0..100 {
+            if ctrl.state() == TestState::Paused {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ctrl.state(), TestState::Paused);
+        ctrl.resume();
+
+        let summary = handle.join().unwrap().unwrap();
+        assert_eq!(summary.error_count, 0);
+    }
+}

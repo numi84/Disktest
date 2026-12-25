@@ -1,15 +1,12 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
+# Rust / Cargo
+/target/
+*.pdb
 
-# Virtual Environment
-.venv/
-venv/
-ENV/
-env/
+# DiskTest spezifisch
+disktest_*.dat
+disktest_session.json
+disktest_session.tmp
+disktest_*.log
 
 # IDEs
 .vscode/
@@ -18,17 +15,7 @@ env/
 *.swo
 *~
 
-# DiskTest spezifisch
-disktest_*.dat
-disktest_session.json
-disktest_*.log
-
 # OS
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# Build
-build/
-dist/
-*.egg-info/

@@ -1,0 +1,21 @@
+[package]
+name = "disktest-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Kommandozeilen-Interface (CLI) für DiskTest"
+
+[[bin]]
+name = "disktest"
+path = "src/main.rs"
+
+[dependencies]
+disktest-core.workspace = true
+clap.workspace = true
+indicatif.workspace = true
+ctrlc.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
