@@ -193,7 +193,9 @@ impl FileAnalyzer {
             return Ok((0, 0));
         };
 
-        let fm = FileManager::new(&self.target_path, self.expected_size, Some(file_count.max(results.len())))?;
+        let max_index = results.iter().map(|r| r.file_index).max().unwrap_or(0);
+        let hint = file_count.max(max_index).max(results.len());
+        let fm = FileManager::new(&self.target_path, self.expected_size, Some(hint))?;
         let mut gen = PatternGenerator::new(pattern, None);
         let mut buf = vec![0u8; self.chunk_size];
         let total_missing = missing.len();
@@ -308,7 +310,9 @@ impl FileAnalyzer {
 
         let file_size_gb = self.expected_size as f64 / (1024.0 * 1024.0 * 1024.0);
         let target_file_count = (requested_total_size_gb / file_size_gb).floor().max(1.0) as usize;
-        let total_file_count = results.len().max(target_file_count);
+        let max_index = results.iter().map(|r| r.file_index).max().unwrap_or(0);
+        let total_file_count = results.len().max(max_index).max(target_file_count);
+        let next_file_index = next_file_index.min(total_file_count);
 
         let selected = if selected_patterns.is_empty() {
             PATTERN_SEQUENCE.to_vec()
@@ -396,5 +400,31 @@ mod tests {
             .unwrap();
         assert_eq!(session.current_pattern_name, "FF");
         assert!(SessionManager::new(dir.path()).exists());
+    }
+
+    #[test]
+    fn test_gap_fill_and_recover_with_high_index_over_1000() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk_size = 4096;
+        let file_size = chunk_size as u64;
+
+        fs::write(dir.path().join("disktest_1000.dat"), vec![0xAAu8; chunk_size]).unwrap();
+        fs::write(dir.path().join("disktest_1002.dat"), vec![0xAAu8; chunk_size]).unwrap();
+
+        let analyzer = FileAnalyzer::new(dir.path(), file_size, chunk_size).unwrap();
+        let results = analyzer.analyze_existing_files();
+        assert_eq!(analyzer.find_missing_indices(&results), vec![1000]); // 0-based index for 1001
+
+        let (filled, errors) = analyzer.fill_missing_files(&results, 2, |_, _, _| {}).unwrap();
+        assert_eq!(filled, 1);
+        assert_eq!(errors, 0);
+        assert!(dir.path().join("disktest_1001.dat").exists());
+
+        let refreshed = analyzer.analyze_existing_files();
+        let session = analyzer
+            .reconstruct_session(&refreshed, 0.0001, vec![PatternType::AltAa], true)
+            .unwrap();
+        assert_eq!(session.file_count, 1002);
+        assert_eq!(session.current_file_index, 1002);
     }
 }

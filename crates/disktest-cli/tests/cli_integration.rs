@@ -104,3 +104,44 @@ fn test_cli_run_analyze_recover_clean_workflow() {
     assert!(!dir.path().join("disktest_002.dat").exists());
     assert!(!dir.path().join("disktest_session.json").exists());
 }
+
+#[test]
+fn test_cli_run_resume_preserves_saved_patterns_and_chunk_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().to_str().unwrap();
+
+    // Prepare a paused session with only pattern "55" and custom chunk_size = 1 MB
+    let mut session = disktest_core::SessionData::new(
+        target,
+        2.0 / 1024.0,
+        2.0 / 1024.0,
+        1,
+        vec![disktest_core::PatternType::Alt55],
+        123,
+    );
+    session.chunk_size = Some(1024 * 1024);
+    session.current_pattern_name = "55".to_string();
+    disktest_core::SessionManager::new(dir.path())
+        .save(&session)
+        .unwrap();
+
+    let out = Command::new(bin_path())
+        .args(["run", target, "--resume", "--no-direct-io", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "resume failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let patterns_started: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| v["event"] == "pattern_changed")
+        .filter_map(|v| v["code"].as_str().map(String::from))
+        .collect();
+    assert_eq!(patterns_started, vec!["55".to_string()]);
+}

@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use disktest_core::{
     check_path_for_session, default_user_log_dir, format_bytes, format_duration,
@@ -222,7 +223,7 @@ impl DiskTestApp {
         };
 
         app.refresh_path_stats();
-        app.start_startup_scan();
+        app.start_startup_scan(Some(cc.egui_ctx.clone()));
         app
     }
 
@@ -269,7 +270,7 @@ impl DiskTestApp {
         }
     }
 
-    pub fn start_startup_scan(&mut self) {
+    pub fn start_startup_scan(&mut self, ctx: Option<Context>) {
         let (tx, rx) = mpsc::channel();
         let scan_enabled = self.settings.session_scan_enabled;
         let recent = self.settings.recent_session_paths();
@@ -294,6 +295,9 @@ impl DiskTestApp {
                 Vec::new()
             };
             let _ = tx.send(found);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
         });
     }
 
@@ -310,7 +314,7 @@ impl DiskTestApp {
         let _ = self.settings.save();
     }
 
-    pub fn handle_start_or_resume(&mut self) {
+    pub fn handle_start_or_resume(&mut self, ctx: &Context) {
         if self.test_state == TestState::Paused {
             if let Some(ref ctrl) = self.engine_control {
                 ctrl.resume();
@@ -320,7 +324,7 @@ impl DiskTestApp {
                 return;
             }
             if let Some(session) = self.paused_session.take() {
-                self.launch_resumed_session(session);
+                self.launch_resumed_session(session, ctx);
                 return;
             }
         }
@@ -366,10 +370,10 @@ impl DiskTestApp {
             }
         }
 
-        self.launch_new_test();
+        self.launch_new_test(ctx);
     }
 
-    pub fn launch_new_test(&mut self) {
+    pub fn launch_new_test(&mut self, ctx: &Context) {
         let target = PathBuf::from(&self.target_path);
         let file_size_bytes = self.file_size_mb * 1024 * 1024;
         let total_size_bytes = (self.test_size_gb * 1024.0 * 1024.0 * 1024.0) as u64;
@@ -414,10 +418,10 @@ impl DiskTestApp {
         self.resume_mode = false;
         self.session_label = format!("Session: {}", target.join("disktest_session.json").display());
 
-        self.spawn_engine(cfg);
+        self.spawn_engine(cfg, ctx);
     }
 
-    pub fn launch_resumed_session(&mut self, mut session: SessionData) {
+    pub fn launch_resumed_session(&mut self, mut session: SessionData, ctx: &Context) {
         let target = PathBuf::from(&session.target_path);
         let file_size_bytes =
             ((session.file_size_gb * 1024.0 * 1024.0 * 1024.0).round() as u64).max(1);
@@ -479,10 +483,10 @@ impl DiskTestApp {
         }
 
         self.resume_mode = false;
-        self.spawn_engine(cfg);
+        self.spawn_engine(cfg, ctx);
     }
 
-    fn spawn_engine(&mut self, config: TestConfig) {
+    fn spawn_engine(&mut self, config: TestConfig, ctx: &Context) {
         match TestEngine::new(config) {
             Ok((engine, control)) => {
                 let (tx, rx) = mpsc::channel();
@@ -491,15 +495,13 @@ impl DiskTestApp {
                 self.test_state = TestState::Running;
                 self.status_message = "Test läuft...".to_string();
 
+                let ctx_thread = ctx.clone();
                 let handle = thread::spawn(move || {
-                    let res = engine.run(|ev| {
+                    let _ = engine.run(|ev| {
                         let _ = tx.send(ev);
+                        ctx_thread.request_repaint();
                     });
-                    if let Err(err) = res {
-                        let _ = tx.send(TestEvent::Failed {
-                            message: err.to_string(),
-                        });
-                    }
+                    ctx_thread.request_repaint();
                 });
                 self.engine_handle = Some(handle);
             }
@@ -738,7 +740,7 @@ impl DiskTestApp {
         }
     }
 
-    pub fn start_file_expansion(&mut self, info: RecoveryInfo) {
+    pub fn start_file_expansion(&mut self, info: RecoveryInfo, ctx: &Context) {
         let (tx, rx) = mpsc::channel();
         self.expansion_rx = Some(rx);
         let total = info.smaller_files.len();
@@ -746,6 +748,7 @@ impl DiskTestApp {
         let file_size_bytes = info.file_size_bytes;
         let overwrite = info.overwrite_corrupted;
         let files = info.smaller_files;
+        let ctx_thread = ctx.clone();
 
         self.dialog = Some(ActiveDialog::FileExpansion {
             filename: "Vorbereitung...".to_string(),
@@ -767,6 +770,7 @@ impl DiskTestApp {
                     success_count: 0,
                     error_count: total,
                 });
+                ctx_thread.request_repaint();
                 return;
             };
             let mut ok = 0;
@@ -782,14 +786,17 @@ impl DiskTestApp {
                     total_files: total,
                     filename: name,
                 });
+                ctx_thread.request_repaint();
                 if let Some(pat) = item.detected_pattern {
                     let tx_inner = tx.clone();
+                    let ctx_inner = ctx_thread.clone();
                     if analyzer
                         .expand_file_to_target_size(&item.filepath, pat, |cur, tot| {
                             let _ = tx_inner.send(ExpansionMsg::BytesProgress {
                                 current_bytes: cur,
                                 total_bytes: tot,
                             });
+                            ctx_inner.request_repaint();
                         })
                         .is_ok()
                     {
@@ -805,7 +812,14 @@ impl DiskTestApp {
                 success_count: ok,
                 error_count: err,
             });
+            ctx_thread.request_repaint();
         });
+    }
+
+    pub fn try_deselect_all_patterns(&mut self) {
+        let mut new_set = HashSet::new();
+        new_set.insert(PATTERN_SEQUENCE[0]);
+        self.apply_pattern_selection_change(new_set);
     }
 
     pub fn try_toggle_pattern(&mut self, pattern: PatternType, checked: bool) {
@@ -818,7 +832,10 @@ impl DiskTestApp {
             }
             new_set.remove(&pattern);
         }
+        self.apply_pattern_selection_change(new_set);
+    }
 
+    fn apply_pattern_selection_change(&mut self, new_set: HashSet<PatternType>) {
         if self.test_state == TestState::Paused {
             let removed_completed: Vec<String> = self
                 .completed_patterns
@@ -882,28 +899,50 @@ impl DiskTestApp {
     fn poll_channels(&mut self, ctx: &Context) {
         // 1. Startup-Scan Ergebnis
         if let Some(rx) = &self.scan_rx {
-            if let Ok(found) = rx.try_recv() {
-                self.scanning = false;
-                self.scan_rx = None;
-                self.status_message = "Bereit".to_string();
-                self.handle_scan_result(found);
-            } else {
-                ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.scanning = false;
+                    self.scan_rx = None;
+                    self.status_message = "Bereit".to_string();
+                    self.handle_scan_result(found);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.scanning = false;
+                    self.scan_rx = None;
+                    self.status_message = "Bereit".to_string();
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
             }
         }
 
         // 2. Engine-Events
         let mut engine_events = Vec::new();
+        let mut engine_disconnected = false;
         if let Some(rx) = &self.engine_rx {
-            while let Ok(ev) = rx.try_recv() {
-                engine_events.push(ev);
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => engine_events.push(ev),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        engine_disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         for ev in engine_events {
             self.apply_engine_event(ev);
         }
-        if self.engine_rx.is_some() {
-            ctx.request_repaint();
+        if engine_disconnected && self.engine_rx.is_some() {
+            self.teardown_engine_channel();
+            if self.test_state == TestState::Running {
+                self.test_state = TestState::Idle;
+                self.status_message = "Bereit".to_string();
+            }
+        } else if self.engine_rx.is_some() && self.test_state == TestState::Running {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         // 3. File-Expansion Events
@@ -978,8 +1017,17 @@ impl DiskTestApp {
             }
         }
         if self.expansion_rx.is_some() {
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
+    }
+
+    fn teardown_engine_channel(&mut self) {
+        self.engine_rx = None;
+        self.engine_control = None;
+        if let Some(handle) = self.engine_handle.take() {
+            let _ = handle.join();
+        }
+        self.refresh_path_stats();
     }
 
     fn handle_scan_result(&mut self, found: Vec<ScannedSession>) {
@@ -1022,14 +1070,6 @@ impl DiskTestApp {
         match ev {
             TestEvent::StateChanged { state } => {
                 self.test_state = state;
-                if matches!(state, TestState::Idle | TestState::Completed | TestState::Error) {
-                    self.engine_rx = None;
-                    self.engine_control = None;
-                    if let Some(handle) = self.engine_handle.take() {
-                        let _ = handle.join();
-                    }
-                    self.refresh_path_stats();
-                }
             }
             TestEvent::StatusChanged { message } => {
                 self.status_message = message;
@@ -1041,6 +1081,11 @@ impl DiskTestApp {
                 ..
             } => {
                 self.pattern_text = format!("{}/{total} ({display_name})", index + 1);
+            }
+            TestEvent::PatternCompleted {
+                completed_patterns, ..
+            } => {
+                self.completed_patterns = completed_patterns;
             }
             TestEvent::PhaseChanged { display_name, .. } => {
                 self.phase_text = display_name;
@@ -1094,6 +1139,7 @@ impl DiskTestApp {
                 self.session_label = format!("Session: {}", session_path.display());
             }
             TestEvent::Completed { summary } => {
+                self.teardown_engine_channel();
                 self.test_state = TestState::Idle;
                 self.session_label.clear();
                 self.status_message = "Bereit".to_string();
@@ -1104,10 +1150,13 @@ impl DiskTestApp {
                 session_path,
                 message,
             } => {
+                self.teardown_engine_channel();
+                self.test_state = TestState::Idle;
                 self.status_message = message;
                 self.session_label = format!("Session: {}", session_path.display());
             }
             TestEvent::Failed { message } => {
+                self.teardown_engine_channel();
                 self.test_state = TestState::Idle;
                 self.status_message = "Fehler".to_string();
                 self.dialog = Some(ActiveDialog::Message {
@@ -1130,7 +1179,7 @@ impl DiskTestApp {
         let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
 
         if ctrl_s && matches!(self.test_state, TestState::Idle | TestState::Paused) {
-            self.handle_start_or_resume();
+            self.handle_start_or_resume(ctx);
         }
         if ctrl_p && self.test_state == TestState::Running {
             self.handle_pause();

@@ -34,7 +34,7 @@ enum Commands {
         /// Zielverzeichnis / Laufwerk für Testdateien
         target_path: PathBuf,
         /// Zu testende Gesamtgröße in GB
-        #[arg(long)]
+        #[arg(long, conflicts_with = "whole_drive")]
         size_gb: Option<f64>,
         /// Nutzt den gesamten verfügbaren Speicher (inkl. vorhandener Testdateien)
         #[arg(long)]
@@ -45,9 +45,9 @@ enum Commands {
         /// Chunk-Größe in MB (Standard: 32)
         #[arg(long, default_value_t = 32)]
         chunk_size_mb: usize,
-        /// Komma-getrennte Testmuster (z.B. 00,ff,aa,55,rnd)
-        #[arg(long, default_value = "00,ff,aa,55,rnd")]
-        patterns: String,
+        /// Komma-getrennte Testmuster (Standard bei neuem Test: 00,ff,aa,55,rnd)
+        #[arg(long)]
+        patterns: Option<String>,
         /// Eigenes Verzeichnis für Log-Dateien
         #[arg(long)]
         log_dir: Option<PathBuf>,
@@ -75,6 +75,9 @@ enum Commands {
         /// Optionale Anpassung der Gesamtgröße in GB
         #[arg(long)]
         size_gb: Option<f64>,
+        /// Optionale Chunk-Größe in MB (Standard: aus Session oder 32)
+        #[arg(long)]
+        chunk_size_mb: Option<usize>,
         /// Optionale Anpassung der Muster (z.B. 00,ff,aa,55,rnd)
         #[arg(long)]
         patterns: Option<String>,
@@ -225,7 +228,7 @@ fn try_main() -> Result<ExitCode> {
             whole_drive,
             file_size_mb,
             chunk_size_mb,
-            &patterns,
+            patterns.as_deref(),
             log_dir,
             log_in_userdir,
             no_direct_io,
@@ -237,6 +240,7 @@ fn try_main() -> Result<ExitCode> {
         Commands::Resume {
             target_path,
             size_gb,
+            chunk_size_mb,
             patterns,
             no_fill_gaps,
             log_dir,
@@ -246,6 +250,7 @@ fn try_main() -> Result<ExitCode> {
         } => cmd_resume(
             target_path,
             size_gb,
+            chunk_size_mb,
             patterns.as_deref(),
             no_fill_gaps,
             log_dir,
@@ -334,7 +339,7 @@ fn cmd_run(
     whole_drive: bool,
     file_size_mb: u64,
     chunk_size_mb: usize,
-    patterns_raw: &str,
+    patterns_raw: Option<&str>,
     log_dir: Option<PathBuf>,
     log_in_userdir: bool,
     no_direct_io: bool,
@@ -351,7 +356,8 @@ fn cmd_run(
         return cmd_resume(
             target_path,
             size_gb,
-            Some(patterns_raw),
+            None,
+            patterns_raw,
             false,
             log_dir,
             log_in_userdir,
@@ -379,7 +385,7 @@ fn cmd_run(
         );
     }
 
-    let selected_patterns = parse_patterns(patterns_raw)?;
+    let selected_patterns = parse_patterns(patterns_raw.unwrap_or("00,ff,aa,55,rnd"))?;
     let fm = FileManager::new(&target_path, file_size_bytes, None)?;
 
     if !force && fm.files_exist() {
@@ -434,6 +440,7 @@ fn cmd_run(
 fn cmd_resume(
     target_path: PathBuf,
     size_gb: Option<f64>,
+    chunk_size_mb: Option<usize>,
     patterns_raw: Option<&str>,
     no_fill_gaps: bool,
     log_dir: Option<PathBuf>,
@@ -475,8 +482,14 @@ fn cmd_resume(
         println!("Migration: {renamed} Dateien auf neues Namensschema umbenannt.");
     }
 
-    // Lücken füllen (falls aktiviert)
-    let chunk_size = DEFAULT_CHUNK_SIZE.min(file_size_bytes as usize).max(1);
+    // Chunk-Größe: CLI-Flag -> gespeicherte Session -> Default
+    let desired_chunk = match chunk_size_mb {
+        Some(mb) => mb
+            .checked_mul(1024 * 1024)
+            .context("Chunk-Größe läuft über.")?,
+        None => session.chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE),
+    };
+    let chunk_size = desired_chunk.min(file_size_bytes as usize).max(1);
     if !no_fill_gaps {
         let analyzer = FileAnalyzer::new(&target_path, file_size_bytes, chunk_size)?;
         let results = analyzer.analyze_existing_files();
@@ -804,6 +817,7 @@ fn cmd_recover(
     if start {
         cmd_resume(
             target_path.to_path_buf(),
+            None,
             None,
             None,
             true,

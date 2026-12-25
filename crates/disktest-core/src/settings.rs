@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::PathBuf;
 
 use chrono::Local;
@@ -97,7 +98,7 @@ impl AppSettings {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
-    /// Speichert Einstellungen atomar als JSON.
+    /// Speichert Einstellungen atomar als JSON (PID-spezifische Temp-Datei + `sync_all`).
     pub fn save(&self) -> Result<()> {
         let Some(path) = Self::config_path() else {
             return Ok(());
@@ -105,11 +106,26 @@ impl AppSettings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("tmp");
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json");
+        let tmp = path.with_file_name(format!("{filename}.{}.tmp", std::process::id()));
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+
+        let write_result = (|| -> Result<()> {
+            let mut file = File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() && tmp.exists() {
+            let _ = fs::remove_file(&tmp);
+        }
+        write_result
     }
 
     /// Speichert den zuletzt verwendeten Pfad.

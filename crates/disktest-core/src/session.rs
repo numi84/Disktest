@@ -64,6 +64,9 @@ pub struct SessionData {
     pub current_phase: String,
     #[serde(default)]
     pub current_chunk_index: usize,
+    /// Chunk-Größe in Bytes (optional für Abwärtskompatibilität mit älteren Sessions).
+    #[serde(default)]
+    pub chunk_size: Option<usize>,
 
     // Reproduzierbarkeit
     #[serde(default)]
@@ -135,6 +138,7 @@ impl SessionData {
             current_file_index: 0,
             current_phase: "write".to_string(),
             current_chunk_index: 0,
+            chunk_size: None,
             random_seed,
             selected_patterns: selected_codes,
             completed_patterns: Vec::new(),
@@ -209,22 +213,32 @@ impl SessionData {
 
     /// Berechnet den Gesamtfortschritt (0.0..=100.0).
     pub fn get_progress_percentage(&self) -> f64 {
-        let num_selected = if self.selected_patterns.is_empty() {
-            PATTERN_SEQUENCE.len()
+        let selected_set: HashSet<String> = if self.selected_patterns.is_empty() {
+            PATTERN_SEQUENCE
+                .iter()
+                .map(|p| p.as_code().to_ascii_uppercase())
+                .collect()
         } else {
-            self.selected_patterns.len()
+            self.selected_patterns
+                .iter()
+                .map(|c| c.to_ascii_uppercase())
+                .collect()
         };
-        let total_phases = num_selected * 2;
+        let total_phases = selected_set.len() * 2;
         if total_phases == 0 {
             return 0.0;
         }
 
-        let completed_phases = self.completed_patterns.len() * 2;
-        let current_pattern_phases = if self
+        let completed_set: HashSet<String> = self
             .completed_patterns
             .iter()
-            .any(|p| p.eq_ignore_ascii_case(&self.current_pattern_name))
-        {
+            .map(|c| c.to_ascii_uppercase())
+            .filter(|c| selected_set.contains(c))
+            .collect();
+        let completed_phases = completed_set.len() * 2;
+
+        let current_upper = self.current_pattern_name.to_ascii_uppercase();
+        let current_pattern_phases = if completed_set.contains(&current_upper) {
             0
         } else if self.current_phase == "verify" {
             1
@@ -232,13 +246,16 @@ impl SessionData {
             0
         };
 
-        let phase_progress = if self.file_count > 0 {
+        let phase_progress = if completed_set.contains(&current_upper) {
+            0.0
+        } else if self.file_count > 0 {
             (self.current_file_index as f64 / self.file_count as f64).clamp(0.0, 1.0)
         } else {
             0.0
         };
 
-        let total_completed = completed_phases as f64 + current_pattern_phases as f64 + phase_progress;
+        let total_completed =
+            completed_phases as f64 + current_pattern_phases as f64 + phase_progress;
         ((total_completed / total_phases as f64) * 100.0).clamp(0.0, 100.0)
     }
 
@@ -269,13 +286,15 @@ impl SessionManager {
         self.session_path.exists()
     }
 
-    /// Atomares Speichern: schreibt `.tmp`, ruft `sync_all()`, ersetzt per `fs::rename`.
+    /// Atomares Speichern: schreibt PID-spezifische `.tmp`, ruft `sync_all()`, ersetzt per `fs::rename`.
     pub fn save(&self, data: &SessionData) -> Result<()> {
         if let Some(parent) = self.session_path.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        let temp_path = self.session_path.with_extension("tmp");
+        let temp_path = self
+            .session_path
+            .with_file_name(format!("{SESSION_FILENAME}.{}.tmp", std::process::id()));
         let json = serde_json::to_string_pretty(data)?;
 
         let write_result = (|| -> Result<()> {
@@ -573,5 +592,24 @@ mod tests {
         assert_eq!(loaded.selected_patterns, vec!["00", "FF", "RND"]);
         assert_eq!(loaded.file_patterns.get(&1).map(String::as_str), Some("FF"));
         assert_eq!(loaded.errors.len(), 1);
+    }
+
+    #[test]
+    fn test_progress_percentage_deduplicates_and_filters_completed() {
+        let mut session = SessionData::new(
+            ".",
+            1.0,
+            2.0,
+            2,
+            vec![PatternType::Zero, PatternType::One],
+            1,
+        );
+        // Duplicate "00" and unrelated "AA" (not in selected_patterns) must be ignored
+        session.completed_patterns = vec!["00".to_string(), "00".to_string(), "AA".to_string()];
+        session.current_pattern_name = "FF".to_string();
+        session.current_phase = "write".to_string();
+        session.current_file_index = 1; // 0.5 of phase
+        // 2 phases done (00) + 0.5 phase (FF write) = 2.5 / 4 = 62.5%
+        assert!((session.get_progress_percentage() - 62.5).abs() < 0.01);
     }
 }

@@ -122,11 +122,25 @@ impl Drop for AlignedBuffer {
     }
 }
 
-/// Prüft ob Datei-Öffnung im Direct-I/O-Modus funktioniert und gibt ein `File`-Objekt zurück.
-pub fn open_read_direct_or_buffered(path: &Path, use_direct_io: bool) -> io::Result<(File, bool)> {
+/// Prüft ob Datei-Öffnung im Direct-I/O-Modus sicher möglich ist (Sektor-Alignment von
+/// `chunk_size`, Dateigröße und `start_offset`) und gibt `(File, used_direct_io)` zurück.
+pub fn open_read_direct_or_buffered(
+    path: &Path,
+    use_direct_io: bool,
+    chunk_size: usize,
+    start_offset: u64,
+) -> io::Result<(File, bool)> {
     if use_direct_io && is_direct_io_available() {
-        if let Ok(file) = open_file_direct_read(path) {
-            return Ok((file, true));
+        let sector_size = get_sector_size(path) as u64;
+        let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let aligned = sector_size > 0
+            && (chunk_size as u64).is_multiple_of(sector_size)
+            && file_len.is_multiple_of(sector_size)
+            && start_offset.is_multiple_of(sector_size);
+        if aligned {
+            if let Ok(file) = open_file_direct_read(path) {
+                return Ok((file, true));
+            }
         }
     }
     Ok((File::open(path)?, false))
@@ -145,5 +159,36 @@ mod tests {
         buf[8191] = 0x55;
         assert_eq!(buf[0], 0xAA);
         assert_eq!(buf[8191], 0x55);
+    }
+
+    #[test]
+    fn test_open_read_direct_or_buffered_alignment_fallback() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+
+        // Unaligned file length -> must fall back to buffered I/O and read cleanly
+        let unaligned_path = dir.path().join("unaligned.dat");
+        std::fs::write(&unaligned_path, vec![0xABu8; 1000]).unwrap();
+        let (mut f, used_direct) =
+            open_read_direct_or_buffered(&unaligned_path, true, 1000, 0).unwrap();
+        assert!(!used_direct);
+        let mut out = vec![0u8; 1000];
+        f.read_exact(&mut out).unwrap();
+        assert!(out.iter().all(|&b| b == 0xAB));
+
+        // Aligned chunk, length and offset -> works with Direct I/O when available
+        let aligned_path = dir.path().join("aligned.dat");
+        std::fs::write(&aligned_path, vec![0xCDu8; 8192]).unwrap();
+        let (mut f2, used_direct2) =
+            open_read_direct_or_buffered(&aligned_path, true, 4096, 0).unwrap();
+        assert_eq!(used_direct2, is_direct_io_available());
+        let mut buf = AlignedBuffer::new(4096, 4096).unwrap();
+        f2.read_exact(&mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0xCD));
+
+        // Unaligned start_offset -> must fall back to buffered I/O
+        let (_, used_direct3) =
+            open_read_direct_or_buffered(&aligned_path, true, 4096, 123).unwrap();
+        assert!(!used_direct3);
     }
 }

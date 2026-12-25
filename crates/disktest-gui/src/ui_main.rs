@@ -18,7 +18,7 @@ pub fn render_main_ui(app: &mut DiskTestApp, ctx: &Context) {
                     ui.close_menu();
                 }
                 if ui.button("Nach Sessions scannen").clicked() {
-                    app.start_startup_scan();
+                    app.start_startup_scan(Some(ctx.clone()));
                     ui.close_menu();
                 }
                 ui.separator();
@@ -87,7 +87,7 @@ pub fn render_main_ui(app: &mut DiskTestApp, ctx: &Context) {
         ui.spacing_mut().item_spacing.y = 10.0;
 
         render_config_section(app, ui);
-        render_control_section(app, ui);
+        render_control_section(app, ui, ctx);
         render_progress_section(app, ui);
         render_log_section(app, ui);
     });
@@ -95,7 +95,8 @@ pub fn render_main_ui(app: &mut DiskTestApp, ctx: &Context) {
 
 fn render_config_section(app: &mut DiskTestApp, ui: &mut Ui) {
     let is_idle = app.test_state == TestState::Idle;
-    let can_edit_size = is_idle || app.test_state == TestState::Paused;
+    let can_edit_size =
+        is_idle || (app.test_state == TestState::Paused && app.engine_control.is_none());
     let can_edit_path = is_idle && !app.resume_mode;
     let can_edit_file_size = is_idle && !app.resume_mode;
     let can_edit_patterns = is_idle || app.test_state == TestState::Paused;
@@ -242,16 +243,13 @@ fn render_config_section(app: &mut DiskTestApp, ui: &mut Ui) {
                 .add_enabled(can_edit_patterns, egui::Button::new("Alle abwählen"))
                 .clicked()
             {
-                let mut set = std::collections::HashSet::new();
-                set.insert(PATTERN_SEQUENCE[0]);
-                app.selected_patterns = set;
-                app.push_pattern_update_if_paused();
+                app.try_deselect_all_patterns();
             }
         });
     });
 }
 
-fn render_control_section(app: &mut DiskTestApp, ui: &mut Ui) {
+fn render_control_section(app: &mut DiskTestApp, ui: &mut Ui, ctx: &Context) {
     let is_idle = app.test_state == TestState::Idle;
     let is_running = app.test_state == TestState::Running;
     let is_paused = app.test_state == TestState::Paused;
@@ -273,7 +271,7 @@ fn render_control_section(app: &mut DiskTestApp, ui: &mut Ui) {
                 )
                 .clicked()
             {
-                app.handle_start_or_resume();
+                app.handle_start_or_resume(ctx);
             }
 
             if ui

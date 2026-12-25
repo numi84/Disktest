@@ -109,6 +109,10 @@ pub enum TestEvent {
         code: String,
         display_name: String,
     },
+    PatternCompleted {
+        code: String,
+        completed_patterns: Vec<String>,
+    },
     PhaseChanged {
         phase: String,
         display_name: String,
@@ -419,8 +423,34 @@ impl TestEngine {
         // Zwei sektor-ausgerichtete Buffer einmalig allokieren und wiederverwenden
         let sector_size = get_sector_size(&self.config.target_path) as usize;
         let align = sector_size.max(4096);
-        let mut write_buf = AlignedBuffer::new(self.chunk_size, align)?;
-        let mut read_buf = AlignedBuffer::new(self.chunk_size, align)?;
+        let mut write_buf = match AlignedBuffer::new(self.chunk_size, align) {
+            Ok(b) => b,
+            Err(e) => {
+                let err = DiskTestError::Io(e);
+                let msg = format!("Fehler beim Allokieren des Schreib-Buffers: {err}");
+                self.control.set_state(TestState::Error);
+                self.logger.error(&msg);
+                on_event(TestEvent::StateChanged {
+                    state: TestState::Error,
+                });
+                on_event(TestEvent::Failed { message: msg });
+                return Err(err);
+            }
+        };
+        let mut read_buf = match AlignedBuffer::new(self.chunk_size, align) {
+            Ok(b) => b,
+            Err(e) => {
+                let err = DiskTestError::Io(e);
+                let msg = format!("Fehler beim Allokieren des Lese-Buffers: {err}");
+                self.control.set_state(TestState::Error);
+                self.logger.error(&msg);
+                on_event(TestEvent::StateChanged {
+                    state: TestState::Error,
+                });
+                on_event(TestEvent::Failed { message: msg });
+                return Err(err);
+            }
+        };
 
         on_event(TestEvent::SessionUpdated {
             session_path: self.session_manager.session_path().to_path_buf(),
@@ -429,27 +459,25 @@ impl TestEngine {
         let mut aborted_by_stop = false;
         let mut fatal_error: Option<DiskTestError> = None;
 
-        // Hauptschleife über ausgewählte Muster
-        let mut pattern_pos = 0usize;
-        while pattern_pos < self.selected_patterns.len() {
-            let pattern_type = self.selected_patterns[pattern_pos];
+        // Hauptschleife über ausgewählte Muster: wählt stets das erste noch nicht abgeschlossene
+        // Muster, damit Pattern-Änderungen während einer Pause keinen Index verschieben.
+        loop {
+            self.apply_pattern_update(&mut session, &mut on_event);
 
-            if session
-                .completed_patterns
+            let Some((pattern_pos, pattern_type)) = self
+                .selected_patterns
                 .iter()
-                .any(|c| c.eq_ignore_ascii_case(pattern_type.as_code()))
-            {
-                self.emit_log(
-                    &mut on_event,
-                    LogLevel::Info,
-                    format!(
-                        "Überspringe Muster {} (bereits abgeschlossen)",
-                        pattern_type.display_name()
-                    ),
-                );
-                pattern_pos += 1;
-                continue;
-            }
+                .copied()
+                .enumerate()
+                .find(|(_, pt)| {
+                    !session
+                        .completed_patterns
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(pt.as_code()))
+                })
+            else {
+                break;
+            };
 
             session.current_pattern_name = pattern_type.as_code().to_string();
             session.current_pattern_index = pattern_pos;
@@ -494,7 +522,7 @@ impl TestEngine {
                     &mut write_buf,
                     &mut on_event,
                 ) {
-                    PhaseOutcome::Continue => {}
+                    PhaseOutcome::Continue | PhaseOutcome::ContinueWithError => {}
                     PhaseOutcome::Stopped => {
                         aborted_by_stop = true;
                         break;
@@ -516,7 +544,7 @@ impl TestEngine {
                 &mut read_buf,
                 &mut on_event,
             ) {
-                PhaseOutcome::Continue => {}
+                PhaseOutcome::Continue | PhaseOutcome::ContinueWithError => {}
                 PhaseOutcome::Stopped => {
                     aborted_by_stop = true;
                     break;
@@ -537,13 +565,13 @@ impl TestEngine {
                     .completed_patterns
                     .push(pattern_type.as_code().to_string());
             }
+            on_event(TestEvent::PatternCompleted {
+                code: pattern_type.as_code().to_string(),
+                completed_patterns: session.completed_patterns.clone(),
+            });
             session.current_file_index = 0;
             session.current_chunk_index = 0;
             session.current_phase = "write".to_string();
-
-            // Muster-Änderungen übernehmen, falls während Pause angepasst
-            self.apply_pattern_update(&mut session, &mut on_event);
-            pattern_pos += 1;
         }
 
         if let Some(err) = fatal_error {
@@ -632,6 +660,7 @@ impl TestEngine {
     {
         if let Some(mut session) = self.config.resume_session.take() {
             session.normalize_legacy_fields();
+            session.chunk_size = Some(self.chunk_size);
             self.initial_resume_pattern = Some(session.current_pattern_name.clone());
             self.initial_resume_phase = Some(session.current_phase.clone());
             self.initial_resume_file = session.current_file_index;
@@ -674,7 +703,7 @@ impl TestEngine {
             let file_size_gb = self.effective_file_size as f64 / (1024.0 * 1024.0 * 1024.0);
             let total_size_gb = self.config.total_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
 
-            let session = SessionData::new(
+            let mut session = SessionData::new(
                 self.config.target_path.to_string_lossy().to_string(),
                 file_size_gb,
                 total_size_gb,
@@ -682,6 +711,7 @@ impl TestEngine {
                 self.selected_patterns.clone(),
                 seed,
             );
+            session.chunk_size = Some(self.chunk_size);
 
             self.total_bytes = self
                 .effective_file_size
@@ -789,6 +819,12 @@ impl TestEngine {
 
         let file_count = session.file_count;
         for file_idx in 0..file_count {
+            let already_skipped_by_resume = is_resume_phase && file_idx < self.initial_resume_file;
+            if already_skipped_by_resume {
+                gen.skip_bytes(self.effective_file_size);
+                continue;
+            }
+
             if session
                 .file_patterns
                 .get(&file_idx)
@@ -804,11 +840,7 @@ impl TestEngine {
                     ),
                 );
                 gen.skip_bytes(self.effective_file_size);
-                continue;
-            }
-
-            if is_resume_phase && file_idx < self.initial_resume_file {
-                gen.skip_bytes(self.effective_file_size);
+                self.bytes_processed = self.bytes_processed.saturating_add(self.effective_file_size);
                 continue;
             }
 
@@ -836,6 +868,9 @@ impl TestEngine {
                     session
                         .file_patterns
                         .insert(file_idx, pattern_type.as_code().to_string());
+                }
+                PhaseOutcome::ContinueWithError => {
+                    session.current_chunk_index = 0;
                 }
                 other => return other,
             }
@@ -919,6 +954,9 @@ impl TestEngine {
                 on_event,
             ) {
                 PhaseOutcome::Continue => {}
+                PhaseOutcome::ContinueWithError => {
+                    session.current_chunk_index = 0;
+                }
                 other => return other,
             }
 
@@ -957,8 +995,9 @@ impl TestEngine {
             .unwrap_or_default();
 
         let start_chunk = session.current_chunk_index.min(self.chunks_per_file);
+        let start_offset = start_chunk as u64 * self.chunk_size as u64;
         let file_res = if start_chunk > 0 {
-            gen.skip_bytes(start_chunk as u64 * self.chunk_size as u64);
+            gen.skip_bytes(start_offset);
             self.emit_log(
                 on_event,
                 LogLevel::Info,
@@ -973,23 +1012,48 @@ impl TestEngine {
                 .truncate(false)
                 .open(filepath)
                 .and_then(|mut f| {
-                    f.seek(SeekFrom::Start(start_chunk as u64 * self.chunk_size as u64))?;
+                    f.set_len(start_offset)?;
+                    f.seek(SeekFrom::Start(start_offset))?;
                     Ok(f)
                 })
         } else {
             File::create(filepath)
         };
 
+        let mut chunks_consumed = start_chunk;
         let mut file = match file_res {
             Ok(f) => f,
-            Err(e) => return self.handle_io_error(session, pattern_type, "write", &filename, e, on_event),
+            Err(e) => {
+                let outcome =
+                    self.handle_io_error(session, pattern_type, "write", &filename, e, on_event);
+                if matches!(outcome, PhaseOutcome::ContinueWithError) {
+                    let remaining_chunks = self.chunks_per_file.saturating_sub(chunks_consumed);
+                    let remaining_bytes = remaining_chunks as u64 * self.chunk_size as u64;
+                    gen.skip_bytes(remaining_bytes);
+                    self.bytes_processed = self.bytes_processed.saturating_add(remaining_bytes);
+                    session.current_chunk_index = 0;
+                }
+                return outcome;
+            }
         };
 
         for chunk_idx in start_chunk..self.chunks_per_file {
             let chunk_start = Instant::now();
             gen.fill_chunk(write_buf);
+            chunks_consumed = chunk_idx + 1;
             if let Err(e) = file.write_all(write_buf) {
-                return self.handle_io_error(session, pattern_type, "write", &filename, e, on_event);
+                let outcome =
+                    self.handle_io_error(session, pattern_type, "write", &filename, e, on_event);
+                if matches!(outcome, PhaseOutcome::ContinueWithError) {
+                    let remaining_chunks = self.chunks_per_file.saturating_sub(chunks_consumed);
+                    let remaining_bytes = remaining_chunks as u64 * self.chunk_size as u64;
+                    gen.skip_bytes(remaining_bytes);
+                    self.bytes_processed = self.bytes_processed.saturating_add(
+                        (remaining_chunks as u64 + 1) * self.chunk_size as u64,
+                    );
+                    session.current_chunk_index = 0;
+                }
+                return outcome;
             }
             let chunk_elapsed = chunk_start.elapsed().as_secs_f64();
 
@@ -1020,7 +1084,12 @@ impl TestEngine {
         }
 
         if let Err(e) = file.sync_all() {
-            return self.handle_io_error(session, pattern_type, "write", &filename, e, on_event);
+            let outcome =
+                self.handle_io_error(session, pattern_type, "write", &filename, e, on_event);
+            if matches!(outcome, PhaseOutcome::ContinueWithError) {
+                session.current_chunk_index = 0;
+            }
+            return outcome;
         }
 
         self.emit_log(on_event, LogLevel::Success, format!("{filename} - Schreiben OK"));
@@ -1048,8 +1117,9 @@ impl TestEngine {
             .unwrap_or_default();
 
         let start_chunk = session.current_chunk_index.min(self.chunks_per_file);
+        let start_offset = start_chunk as u64 * self.chunk_size as u64;
         if start_chunk > 0 {
-            gen.skip_bytes(start_chunk as u64 * self.chunk_size as u64);
+            gen.skip_bytes(start_offset);
             self.emit_log(
                 on_event,
                 LogLevel::Info,
@@ -1060,23 +1130,32 @@ impl TestEngine {
             );
         }
 
+        let mut chunks_consumed = start_chunk;
+        let mut file_errors = 0usize;
+
         // Cache-Flush vor Verifikation um echte Disk-Daten zu lesen
         flush_file_cache(filepath);
 
-        let (mut file, used_direct_io) =
-            match open_read_direct_or_buffered(filepath, self.config.use_direct_io) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    return self.handle_io_error(
-                        session,
-                        pattern_type,
-                        "verify",
-                        &filename,
-                        e,
-                        on_event,
-                    )
+        let (mut file, used_direct_io) = match open_read_direct_or_buffered(
+            filepath,
+            self.config.use_direct_io,
+            self.chunk_size,
+            start_offset,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let outcome =
+                    self.handle_io_error(session, pattern_type, "verify", &filename, e, on_event);
+                if matches!(outcome, PhaseOutcome::ContinueWithError) {
+                    let remaining_chunks = self.chunks_per_file.saturating_sub(chunks_consumed);
+                    let remaining_bytes = remaining_chunks as u64 * self.chunk_size as u64;
+                    gen.skip_bytes(remaining_bytes);
+                    self.bytes_processed = self.bytes_processed.saturating_add(remaining_bytes);
+                    session.current_chunk_index = 0;
                 }
-            };
+                return outcome;
+            }
+        };
 
         if self.config.use_direct_io && !used_direct_io {
             self.emit_log(
@@ -1087,32 +1166,38 @@ impl TestEngine {
         }
 
         if start_chunk > 0 {
-            let offset = start_chunk as u64 * self.chunk_size as u64;
-            if let Err(e) = file.seek(SeekFrom::Start(offset)) {
-                return self.handle_io_error(
-                    session,
-                    pattern_type,
-                    "verify",
-                    &filename,
-                    e,
-                    on_event,
-                );
+            if let Err(e) = file.seek(SeekFrom::Start(start_offset)) {
+                let outcome =
+                    self.handle_io_error(session, pattern_type, "verify", &filename, e, on_event);
+                if matches!(outcome, PhaseOutcome::ContinueWithError) {
+                    let remaining_chunks = self.chunks_per_file.saturating_sub(chunks_consumed);
+                    let remaining_bytes = remaining_chunks as u64 * self.chunk_size as u64;
+                    gen.skip_bytes(remaining_bytes);
+                    self.bytes_processed = self.bytes_processed.saturating_add(remaining_bytes);
+                    session.current_chunk_index = 0;
+                }
+                return outcome;
             }
         }
 
         for chunk_idx in start_chunk..self.chunks_per_file {
             let chunk_start = Instant::now();
             gen.fill_chunk(expected_buf);
+            chunks_consumed = chunk_idx + 1;
 
             if let Err(e) = file.read_exact(read_buf) {
-                return self.handle_io_error(
-                    session,
-                    pattern_type,
-                    "verify",
-                    &filename,
-                    e,
-                    on_event,
-                );
+                let outcome =
+                    self.handle_io_error(session, pattern_type, "verify", &filename, e, on_event);
+                if matches!(outcome, PhaseOutcome::ContinueWithError) {
+                    let remaining_chunks = self.chunks_per_file.saturating_sub(chunks_consumed);
+                    let remaining_bytes = remaining_chunks as u64 * self.chunk_size as u64;
+                    gen.skip_bytes(remaining_bytes);
+                    self.bytes_processed = self.bytes_processed.saturating_add(
+                        (remaining_chunks as u64 + 1) * self.chunk_size as u64,
+                    );
+                    session.current_chunk_index = 0;
+                }
+                return outcome;
             }
             let chunk_elapsed = chunk_start.elapsed().as_secs_f64();
 
@@ -1141,6 +1226,7 @@ impl TestEngine {
                 };
 
                 self.error_count += 1;
+                file_errors += 1;
                 session.add_error(&filename, pattern_type.as_code(), "verify", &msg);
                 self.logger
                     .error(format!("{filename} - Verifikation fehlgeschlagen: {msg}"));
@@ -1185,13 +1271,22 @@ impl TestEngine {
             }
         }
 
-        self.emit_log(
-            on_event,
-            LogLevel::Success,
-            format!("{filename} - Verifizierung OK"),
-        );
         session.current_chunk_index = 0;
-        PhaseOutcome::Continue
+        if file_errors == 0 {
+            self.emit_log(
+                on_event,
+                LogLevel::Success,
+                format!("{filename} - Verifizierung OK"),
+            );
+            PhaseOutcome::Continue
+        } else {
+            self.emit_log(
+                on_event,
+                LogLevel::Error,
+                format!("{filename} - Verifizierung FEHLGESCHLAGEN ({file_errors} Fehler)"),
+            );
+            PhaseOutcome::ContinueWithError
+        }
     }
 
     fn handle_io_error<F>(
@@ -1269,7 +1364,7 @@ impl TestEngine {
                 critical: false,
             },
         });
-        PhaseOutcome::Continue
+        PhaseOutcome::ContinueWithError
     }
 
     fn handle_pause<F>(
@@ -1325,6 +1420,7 @@ impl TestEngine {
                     .saturating_mul(session.file_count as u64)
                     .saturating_mul(2)
                     .saturating_mul(self.selected_patterns.len() as u64);
+                self.bytes_processed = self.calculate_processed_bytes(session);
                 self.save_session(session, on_event);
             }
         }
@@ -1438,6 +1534,7 @@ impl TestEngine {
 
 enum PhaseOutcome {
     Continue,
+    ContinueWithError,
     Stopped,
     Fatal(DiskTestError),
 }
@@ -1603,5 +1700,145 @@ mod tests {
 
         let summary = handle.join().unwrap().unwrap();
         assert_eq!(summary.error_count, 0);
+    }
+
+    #[test]
+    fn test_pattern_update_during_pause_does_not_skip_next_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk_size = 64 * 1024;
+        let file_size = chunk_size as u64 * 2;
+
+        let mut cfg = TestConfig::new(dir.path(), file_size, file_size);
+        cfg.chunk_size = chunk_size;
+        cfg.use_direct_io = false;
+        cfg.selected_patterns = vec![PatternType::Zero, PatternType::One, PatternType::AltAa];
+
+        let (engine, ctrl) = TestEngine::new(cfg).unwrap();
+        let ctrl_t = ctrl.clone();
+        let handle = thread::spawn(move || {
+            let mut started_patterns = Vec::new();
+            let mut paused = false;
+            let res = engine.run(|e| match e {
+                TestEvent::PatternChanged { code, .. } => {
+                    started_patterns.push(code);
+                }
+                TestEvent::Progress { .. } if !paused => {
+                    paused = true;
+                    ctrl_t.pause();
+                }
+                _ => {}
+            });
+            (res, started_patterns)
+        });
+
+        for _ in 0..100 {
+            if ctrl.state() == TestState::Paused {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ctrl.state(), TestState::Paused);
+
+        // Remove Zero and add Alt55 while paused: One and AltAa must NOT be skipped
+        ctrl.update_patterns_while_paused(
+            vec![PatternType::One, PatternType::AltAa, PatternType::Alt55],
+            vec!["00".to_string()],
+        );
+        ctrl.resume();
+
+        let (summary_res, started) = handle.join().unwrap();
+        let summary = summary_res.unwrap();
+        assert_eq!(summary.error_count, 0);
+        assert!(started.contains(&"FF".to_string()), "started={started:?}");
+        assert!(started.contains(&"AA".to_string()), "started={started:?}");
+        assert!(started.contains(&"55".to_string()), "started={started:?}");
+    }
+
+    #[test]
+    fn test_corrupted_file_logs_failure_not_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk_size = 64 * 1024;
+        let file_size = chunk_size as u64;
+        let mut data = vec![0x55u8; chunk_size];
+        data[10] = 0xAA;
+        fs::write(dir.path().join("disktest_001.dat"), &data).unwrap();
+
+        let mut session = SessionData::new(
+            dir.path().to_string_lossy(),
+            file_size as f64 / (1024.0 * 1024.0 * 1024.0),
+            file_size as f64 / (1024.0 * 1024.0 * 1024.0),
+            1,
+            vec![PatternType::Alt55],
+            0,
+        );
+        session.current_phase = "verify".to_string();
+        session.current_pattern_name = "55".to_string();
+
+        let mut cfg = TestConfig::new(dir.path(), file_size, file_size);
+        cfg.chunk_size = chunk_size;
+        cfg.use_direct_io = false;
+        cfg.selected_patterns = vec![PatternType::Alt55];
+        cfg.resume_session = Some(session);
+
+        let (engine, _ctrl) = TestEngine::new(cfg).unwrap();
+        let mut logs = Vec::new();
+        let summary = engine
+            .run(|e| {
+                if let TestEvent::Log { entry } = e {
+                    logs.push(entry.message);
+                }
+            })
+            .unwrap();
+
+        assert_eq!(summary.error_count, 1);
+        assert!(!logs.iter().any(|m| m.contains("Verifizierung OK")));
+        assert!(logs.iter().any(|m| m.contains("Verifizierung FEHLGESCHLAGEN")));
+    }
+
+    #[test]
+    fn test_missing_file_during_random_verify_keeps_rng_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk_size = 64 * 1024;
+        let file_size = chunk_size as u64 * 2;
+        let seed = 987654321_u64;
+
+        let mut gen = PatternGenerator::new(PatternType::Random, Some(seed));
+        let f1 = gen.generate_chunk(file_size as usize);
+        let f2 = gen.generate_chunk(file_size as usize);
+        // Only write disktest_002.dat; disktest_001.dat is missing!
+        let _ = f1;
+        fs::write(dir.path().join("disktest_002.dat"), &f2).unwrap();
+
+        let mut session = SessionData::new(
+            dir.path().to_string_lossy(),
+            file_size as f64 / (1024.0 * 1024.0 * 1024.0),
+            (file_size * 2) as f64 / (1024.0 * 1024.0 * 1024.0),
+            2,
+            vec![PatternType::Random],
+            seed,
+        );
+        session.current_phase = "verify".to_string();
+        session.current_pattern_name = "RND".to_string();
+
+        let mut cfg = TestConfig::new(dir.path(), file_size, file_size * 2);
+        cfg.chunk_size = chunk_size;
+        cfg.use_direct_io = false;
+        cfg.selected_patterns = vec![PatternType::Random];
+        cfg.resume_session = Some(session);
+
+        let (engine, _ctrl) = TestEngine::new(cfg).unwrap();
+        let mut errors = Vec::new();
+        let summary = engine
+            .run(|e| {
+                if let TestEvent::ErrorOccurred { error } = e {
+                    errors.push(error);
+                }
+            })
+            .unwrap();
+
+        // Only the missing disktest_001.dat should error; disktest_002.dat must stay synced!
+        assert_eq!(summary.error_count, 1);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].file.as_deref(), Some("disktest_001.dat"));
     }
 }

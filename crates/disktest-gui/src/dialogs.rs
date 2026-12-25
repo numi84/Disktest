@@ -629,7 +629,7 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
             }
             PostDialogAction::ContinueRecovery(info) => {
                 if info.expand_smaller && !info.smaller_files.is_empty() {
-                    app.start_file_expansion(info);
+                    app.start_file_expansion(info, ctx);
                 } else {
                     app.finish_file_recovery(
                         info.target_path,
@@ -643,7 +643,7 @@ pub fn render_active_dialog(app: &mut DiskTestApp, ctx: &Context) {
                 file_size,
                 overwrite,
             } => app.finish_file_recovery(target, file_size, overwrite),
-            PostDialogAction::ForceStartNewTest => app.launch_new_test(),
+            PostDialogAction::ForceStartNewTest => app.launch_new_test(ctx),
             PostDialogAction::DeleteFiles(target) => app.execute_delete_files(&target),
             PostDialogAction::StopConfirmed => app.handle_stop_confirmed(),
             PostDialogAction::ApplyPatternUpdate {

@@ -228,6 +228,10 @@ impl FileManager {
                 width = self.digits
             );
             let new_path = self.target_path.join(new_name);
+            if new_path.exists() {
+                errors += 1;
+                continue;
+            }
             match fs::rename(&old_path, &new_path) {
                 Ok(()) => renamed += 1,
                 Err(_) => errors += 1,
@@ -299,5 +303,19 @@ mod tests {
         let fm = FileManager::new(dir.path(), 1, None).unwrap();
         assert!(fm.calculate_file_count(0).is_err());
         assert!(fm.calculate_file_count(2_000_000).is_err());
+    }
+
+    #[test]
+    fn test_migrate_does_not_overwrite_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("disktest_001.dat"), b"old").unwrap();
+        fs::write(dir.path().join("disktest_0001.dat"), b"existing").unwrap();
+
+        let fm4 = FileManager::new(dir.path(), 1024 * 1024, Some(2000)).unwrap();
+        let (renamed, errors) = fm4.migrate_old_filenames();
+        assert_eq!(renamed, 0);
+        assert_eq!(errors, 1);
+        assert_eq!(fs::read(dir.path().join("disktest_0001.dat")).unwrap(), b"existing");
+        assert_eq!(fs::read(dir.path().join("disktest_001.dat")).unwrap(), b"old");
     }
 }
