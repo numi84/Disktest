@@ -80,6 +80,12 @@ cargo build --release -p disktest-gui
 
 > Hinweis: `O_DIRECT` und NVMe-S.M.A.R.T. fallen unter Linux derzeit sauber auf `posix_fadvise(POSIX_FADV_DONTNEED)` bzw. deaktiviertes Health-Monitoring zurück.
 
+### Automatische Builds (GitHub Actions)
+
+Der Workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) führt bei jedem Push auf `main`, bei Pull Requests, manuell (`workflow_dispatch`) sowie bei Release-Tags (`v*`) automatisch `clippy`, Tests und Release-Builds für **Linux** (`ubuntu-latest`) und **Windows** (`windows-latest`) aus:
+- **Artefakte:** Unter dem Tab **Actions** stehen `disktest-linux-x86_64` (`.tar.gz` + `.sha256`) und `disktest-windows-x86_64` (`.zip` + `.sha256`) 30 Tage zum Download bereit.
+- **Releases:** Ein Tag-Push (z. B. `git tag v2.0.0 && git push origin v2.0.0`) veröffentlicht beide Archive automatisch als GitHub Release.
+
 ## GUI starten
 
 ```powershell
